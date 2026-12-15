@@ -31,9 +31,10 @@ class ConversationTests(unittest.TestCase):
              "lamq_stats": {"visible_decode_tokens": 1}},
         ]
         stream = "".join("data: " + json.dumps(e) + "\n\n" for e in events)
-        with patch.object(dialog, "urlopen", return_value=io.BytesIO((stream + "data: [DONE]\n").encode())), \
+        with patch.object(dialog, "urlopen", return_value=io.BytesIO((stream + "data: [DONE]\n").encode())) as send, \
              patch.object(dialog.time, "perf_counter", side_effect=[0., 1., 1.25, 1.5]):
             result = dialog.turn("http://127.0.0.1", [], 10, 1)
+        self.assertEqual(json.loads(send.call_args[0][0].data)["reasoning_effort"], "off")
         self.assertEqual(result["answer"], "你好")
         self.assertEqual(result["decode_s"], 0.5)
         self.assertEqual(result["gap_s"], 0.25)

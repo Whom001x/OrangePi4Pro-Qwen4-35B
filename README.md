@@ -5,6 +5,7 @@
 ![Orange Pi 4 Pro 上运行 Qwen4-35B-A3B，4 GB 内存和 16 GB Intel 傲腾，Turbo 三轮对话实测 3.95 token/s](docs/orange-pi.svg)
 
 <p align="center">
+  <a href="#思考模式">思考模式</a> ·
   <a href="#三轮中文对话实测">对话实测</a> ·
   <a href="#傲腾怎么用">傲腾存储</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -17,7 +18,21 @@
 一块 **4 GB 的香橙派 4 Pro**，搭配 **16 GB Intel 傲腾 NVMe** 和一张 SD 卡，离线运行 **Qwen4-35B-A3B**。常用专家留在内存里，冷专家按需从傲腾读入。推理全在香橙派上完成，支持浏览器、命令行和流式 API。
 
 > [!IMPORTANT]
-> **硬件还没跑满，欢迎大佬一起优化！** 一组三轮中文对话实测 **3.95 token/s**，用的是允许精度损失的 Turbo 档。严格档另一次测到 **3.16 token/s**。严格档 4、Turbo 档 8 token/s 都还是目标。
+> **硬件还没跑满，欢迎大佬一起优化！** 一组三轮中文对话实测 **3.95 token/s**，用的是允许精度损失的 Turbo 档，思考关闭。严格档另一次测到 **3.16 token/s**。严格档 4、Turbo 档 8 token/s 都还是目标。
+
+## 思考模式
+
+网页和聊天 API 默认使用 **`high`**。在输入框上方选择强度，下一条消息就会生效。切换强度无需重启，可能需要重新处理对话历史。推理速度档和思考强度可以分别选择。
+
+| 关闭 | 轻度 | 深度（默认） | 极深 |
+| --- | --- | --- | --- |
+| `off` | `low` | `high` | `xhigh` |
+
+点每条回答上的 **思考中** 或 **思考过程** 就能展开和收起。收起只影响显示。思考和正文共用 `max_tokens`，思考耗时计入正文首字等待。正文速度扣除思考和首段文字。剩余正文不足 2 个 token，或测速窗口短于 100 毫秒时，网页会显示「短答未计速」。
+
+API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考放在 `delta.reasoning_content`，正文放在 `delta.content`。非流式响应使用 `message.reasoning_content` 和 `message.content`。多轮对话建议把完整的助手消息传回，便于复用上下文。达到长度上限时，如果思考还没结束，正文会留空。
+
+**下方的历史速度在 `off` 下测得。** `bench/dialog.py` 会显式关闭思考，方便按原条件复测。
 
 ## 三轮中文对话实测
 
@@ -135,7 +150,7 @@ python3 server.py --model "$MODEL" --mtp-dir "$MTP" \
 curl http://127.0.0.1:8080/api/device
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-35b-a3b-lamq","messages":[{"role":"user","content":"一句话介绍你自己。"}],"max_tokens":80,"stream":true}'
+  -d '{"model":"qwen4-35b-a3b-lamq","messages":[{"role":"user","content":"一句话介绍你自己。"}],"reasoning_effort":"high","max_tokens":1024,"stream":true}'
 ```
 
 - `quality` 使用全专家验证和严格匹配。这里的严格是相对当前量化引擎而言。
@@ -150,7 +165,7 @@ python3 bench/dialog.py brief
 python3 bench/dialog.py handoff
 ```
 
-第一条离线重算已发布记录。后两条向本机服务发起真实对话。上面的启动命令默认使用严格档，复测 Turbo 时需先在网页中切换，并核对实际启用的加速器和缓存。请分别记录首字等待、输出速度、自然结束和回答内容。比较版本时保持模型、缓存、档位及输入历史一致。
+第一条离线重算已发布记录。后两条向本机服务发起关闭思考的真实对话。上面的启动命令默认使用严格档，复测 Turbo 时需先在网页中切换，并核对实际启用的加速器和缓存。请分别记录首字等待、输出速度、自然结束和回答内容。比较版本时保持模型、缓存、档位及输入历史一致。
 
 | 入口 | 内容 |
 | --- | --- |

@@ -5,6 +5,7 @@
 ![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. A three-turn Turbo run reached 3.95 tokens per second.](docs/orange-pi.svg)
 
 <p align="center">
+  <a href="#reasoning-modes">Reasoning</a> ·
   <a href="#three-turn-benchmarks">Results</a> ·
   <a href="#how-optane-fits-in">Storage layout</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -16,7 +17,21 @@
 **Qwen4-35B-A3B runs offline on an Orange Pi 4 Pro.** The board keeps frequently used experts in RAM and fetches other experts from a 16 GB Intel Optane NVMe drive. An SD card holds the rest of the model files. All inference runs on the board. You can use a browser, the command line or a streaming HTTP API.
 
 > [!IMPORTANT]
-> **There is still room to improve.** We measured **3.95 tokens/s** in one three-turn conversation using approximate Turbo decoding. A separate strict run reached **3.16 tokens/s**. The GPU and NPU still spend time idle. Help us reach **4 tokens/s in strict mode** and **8 tokens/s in Turbo** while keeping multi-turn replies coherent.
+> **There is still room to improve.** We measured **3.95 tokens/s** in one three-turn conversation using approximate Turbo decoding with reasoning off. A separate strict run reached **3.16 tokens/s**. The GPU and NPU still spend time idle. Help us reach **4 tokens/s in strict mode** and **8 tokens/s in Turbo** while keeping multi-turn replies coherent.
+
+## Reasoning modes
+
+The web UI and chat API default to **`high`**. Pick a level above the chat input. The next message uses it without restarting the engine. Switching levels can trigger a fresh prefill of the conversation. The speed profile is independent of this setting.
+
+| Off | Light | Deep (default) | Extra deep |
+| --- | --- | --- | --- |
+| `off` | `low` | `high` | `xhigh` |
+
+Click the disclosure above a reply to expand or collapse reasoning during and after generation. Collapsing it only changes what you see. Reasoning and the answer share `max_tokens`. Time to first answer includes reasoning. Answer throughput excludes reasoning and the first visible answer chunk. The UI skips speed estimates for fewer than two remaining answer tokens or a measurement window under 100 ms.
+
+Set `"reasoning_effort":"low"` or another level in a request to override the default. Streaming responses use `delta.reasoning_content` for reasoning and `delta.content` for the answer. Non-streaming responses use `message.reasoning_content` and `message.content`. Send the complete assistant message back on the next turn for context reuse. If the token limit interrupts reasoning, the answer remains empty.
+
+**The historical benchmarks below used `off`.** The benchmark client requests it explicitly to keep the workload comparable.
 
 ## Three-turn benchmarks
 
@@ -142,7 +157,7 @@ From a second terminal on the board, check the active engine and stream a reply.
 curl http://127.0.0.1:8080/api/device
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-35b-a3b-lamq","messages":[{"role":"user","content":"Introduce yourself in one sentence."}],"max_tokens":80,"stream":true}'
+  -d '{"model":"qwen4-35b-a3b-lamq","messages":[{"role":"user","content":"Introduce yourself in one sentence."}],"reasoning_effort":"high","max_tokens":1024,"stream":true}'
 ```
 
 - `quality` uses full expert verification and strict draft matching against this quantized engine.
@@ -157,7 +172,7 @@ python3 bench/dialog.py brief
 python3 bench/dialog.py handoff
 ```
 
-The first command recalculates the archived numbers offline. The other two send real three-turn conversations to the local server using its current settings. The example server starts in strict mode. To compare with the archived Turbo data, select Turbo and check which accelerators and caches are active. Keep prompts, history, hardware and cache state matched across builds.
+The first command recalculates the archived numbers offline. The other two send real three-turn conversations to the local server with reasoning explicitly off. The example server starts in strict mode. To compare with the archived Turbo data, select Turbo and check which accelerators and caches are active. Keep prompts, history, hardware and cache state matched across builds.
 
 | Source | Responsibility |
 | --- | --- |

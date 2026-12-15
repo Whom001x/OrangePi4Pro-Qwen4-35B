@@ -32,11 +32,13 @@ python3 server.py --model "$MODEL" --mtp-dir "$MTP" --speed-profile quality \
 
 For a run without MTP, omit the checker's `--mtp` argument and pass `--mtp-dir ""` to the server. Open [the local UI](http://127.0.0.1:8080/) on the board or forward its loopback port over SSH. The HTTP API is unauthenticated. The published server defaults to loopback.
 
+[Reasoning](../README.en.md#reasoning-modes) defaults to `high` in the UI and API. The four controls above the input change the level for the next request. Click the disclosure above a reply to expand or collapse its reasoning.
+
 ## Reproducing results
 
 Run `python3 bench/dialog.py --reference` offline, or `python3 bench/dialog.py brief` against a running server. The client keeps actual assistant messages across three turns. It divides the sum of visible tokens after the first text chunk by the sum of decode durations. It also reports time to first text and natural stops.
 
-The archived Turbo runs reached 3.836 and 3.950 visible tokens/s on two sets of prompts with optional GPU/NPU plugins and precomputed caches. These are historical single runs. The strict profile uses full expert verification. Turbo includes approximate draft acceptance and expert pruning. Please report the active path from `/api/device` when contributing results.
+With reasoning off, the archived Turbo runs reached 3.836 and 3.950 visible tokens/s on two sets of prompts with optional GPU/NPU plugins and precomputed caches. These are historical single runs. The strict profile uses full expert verification. Turbo includes approximate draft acceptance and expert pruning. Please report the active path from `/api/device` when contributing results.
 
 The board still has idle GPU and NPU time. A separate, earlier profiling run measured 8.91% average GPU load and 1.054 seconds of NPU execution in a 41.83-second decode window. These metrics cannot establish a DRAM bandwidth limit or predict a speedup. A separate strict run reached about 3.16 tokens/s. The goals of 4 tokens/s in strict mode and 8 in Turbo remain open. See the [measurements](../bench/README.en.md#hardware-profile).
 

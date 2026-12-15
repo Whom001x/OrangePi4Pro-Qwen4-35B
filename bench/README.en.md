@@ -10,7 +10,7 @@ python3 bench/dialog.py brief --base http://127.0.0.1:8080
 python3 bench/dialog.py handoff
 ```
 
-The first command recalculates historical results offline. The other commands use the server’s current settings and cache state without restarting it. The client checks for a complete stream and a visible token count. The `brief` and `handoff` limits are 128 and 384 tokens per turn. Hitting a limit counts as an incomplete answer.
+The first command recalculates historical results offline. The other commands explicitly request `reasoning_effort=off` to match the original runs. The UI and API default to `high`. The tests keep the server’s current speed profile and cache state without restarting it. The client checks for a complete stream and a visible token count. The `brief` and `handoff` limits are 128 and 384 tokens per turn. Hitting a limit counts as an incomplete answer.
 
 ## Timing
 

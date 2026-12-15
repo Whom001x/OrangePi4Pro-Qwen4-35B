@@ -36,6 +36,63 @@ PROFILES = {
                   verify_min_k=3, verify_keep_cached=True, draft_slack=3.5),
 }
 
+REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+DEFAULT_EFFORT = "high"
+
+
+def reasoning_effort(data):
+    """Resolve the template's switches for this request, independently of speed presets."""
+    enabled = data.get("enable_thinking")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise ValueError("enable_thinking must be a boolean")
+    effort = data.get("reasoning_effort")
+    if effort is None:
+        return "off" if enabled is False else DEFAULT_EFFORT
+    if effort not in REASONING_EFFORTS:
+        raise ValueError("reasoning_effort must be off, low, high or xhigh")
+    if enabled is not None and enabled != (effort != "off"):
+        raise ValueError("conflicting reasoning_effort and enable_thinking")
+    return effort
+
+
+class ReplyDecoder:
+    """The prompt already contains <think>. Only tokenizer control IDs switch channels."""
+
+    def __init__(self, rt, effort):
+        self.rt = rt
+        self.open_id = rt.tok.special["<think>"]
+        self.close_id = rt.tok.special["</think>"]
+        self.thinking = effort != "off"
+        self.ids = []
+        self.parts = {"reasoning_content": [], "content": []}
+        self.counts = dict.fromkeys(self.parts, 0)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.reasoning_end = None
+
+    def feed(self, tid):
+        field = "reasoning_content" if self.thinking else "content"
+        if tid is not None:
+            self.ids.append(tid)
+        if tid is None or tid == self.close_id or tid == self.open_id:
+            piece = self.decoder.decode(b"", final=True)
+            self.decoder.reset()
+            if tid == self.close_id and self.thinking:
+                self.reasoning_end = time.perf_counter()
+                self.thinking = False
+        else:
+            self.counts[field] += 1
+            piece = self.decoder.decode(self.rt.token_to_bytes(tid))
+        if piece:
+            self.parts[field].append(piece)
+        return field, piece
+
+    def message(self):
+        msg = {"role": "assistant", "content": "".join(self.parts["content"])}
+        if self.parts["reasoning_content"]:
+            msg["reasoning_content"] = "".join(self.parts["reasoning_content"])
+        return msg
+
+
 def profile_name(cfg):
     for name, values in PROFILES.items():
         if all(cfg.get(k, 0) == v for k,v in values.items()):
@@ -183,7 +240,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .msg-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 6px; }
 
   .composer {
-    border-top: 1px solid var(--border); background: var(--panel); padding: 12px 16px;
+    background: var(--panel); padding: 10px 16px 12px;
     display: flex; gap: 10px; align-items: flex-end;
   }
   .composer textarea {
@@ -192,6 +249,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-radius: 10px; padding: 10px 12px; font-size: 14px; font-family: var(--sans); line-height: 1.45;
   }
   .composer textarea:focus, .ctrl select:focus, .ctrl input:focus { outline: none; border-color: var(--accent); }
+  .effort-bar {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px 0; border-top: 1px solid var(--border); background: var(--panel);
+  }
+  .effort-bar > span { color: var(--muted); font-size: 13px; }
+  .efforts { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--bg); }
+  .efforts label { position: relative; cursor: pointer; }
+  .efforts input { position: absolute; margin: 0; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+  .efforts label span {
+    display: block; padding: 6px 11px; border-radius: 7px; font-size: 13px; color: #b5c4da;
+  }
+  .efforts small { font-family: var(--mono); font-size: 11px; }
+  .efforts input:checked + span { color: #a0e5ff; background: #123853; box-shadow: inset 0 0 0 1px #2878a3; }
+  .efforts input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .efforts input:disabled { cursor: default; }
+  .efforts input:disabled:not(:checked) + span { opacity: .55; }
+  .reasoning { margin-bottom: 8px; color: #bac8db; font-size: 13px; }
+  .reasoning summary { color: #86d5fa; width: fit-content; cursor: pointer; font-weight: 600; }
+  .reasoning summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .reasoning-body {
+    margin-top: 8px; padding: 4px 0 4px 12px; border-left: 2px solid #375676;
+    white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32vh; overflow-y: auto; line-height: 1.7;
+  }
+  @media (max-width: 610px) {
+    .app { height: 100dvh; }
+    .app .device-pane { max-height: 24dvh; }
+    .chat-topbar { flex-wrap: wrap; padding: 8px 12px; gap: 6px; }
+    .metrics-strip { gap: 5px 10px; font-size: 11px; }
+    .messages { padding: 12px; }
+    .effort-bar { padding: 8px 12px 0; gap: 6px; }
+    .effort-bar > span { position: absolute; overflow: hidden; width: 1px; height: 1px; }
+    .efforts { flex: 1; }
+    .efforts label { flex: 1; text-align: center; }
+    .efforts label span { padding: 7px 2px; font-size: 12px; }
+    .efforts small { display: block; }
+    .composer textarea { min-width: 0; }
+  }
 </style>
 </head>
 <body>
@@ -330,11 +424,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <main class="chat-pane">
     <div class="chat-topbar">
       <div class="metrics-strip">
-        <span>TTFT: <b id="mTtft">-- ms</b></span>
+        <span title="含思考用时">正文首字 <b id="mTtft">-- ms</b></span>
         <span>KV复用: <b id="mReuse">--</b></span>
         <span>上下文: <b id="mCtx">0/65536</b></span>
         <span>KV池: <b id="mKvPool">--</b></span>
-        <span title="从首段可见文字到结束，扣除首段和结束符">输出速度 <b id="mDecode">-- tok/s</b></span>
+        <span title="从首段正文到结束，扣除思考、首段和结束符">输出速度 <b id="mDecode">-- tok/s</b></span>
         <span>接受率: <b id="mAccept">--%</b></span>
         <span>Peak RSS: <b id="mRss">-- MiB</b></span>
       </div>
@@ -348,6 +442,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="msg system">已连接香橙派 4 Pro · Qwen4-35B-A3B 推理服务。加速档可能降低准确度，重要计算和代码可切换到全量档。</div>
     </div>
 
+    <div class="effort-bar">
+      <span id="effortLabel">思考强度</span>
+      <div class="efforts" role="radiogroup" aria-labelledby="effortLabel">
+        <label><input type="radio" name="effort" value="off"><span>关闭 <small>off</small></span></label>
+        <label><input type="radio" name="effort" value="low"><span>轻度 <small>low</small></span></label>
+        <label><input type="radio" name="effort" value="high" checked><span>深度 <small>high</small></span></label>
+        <label><input type="radio" name="effort" value="xhigh"><span>极深 <small>xhigh</small></span></label>
+      </div>
+    </div>
     <div class="composer">
       <textarea id="promptInput" rows="2" placeholder="输入问题（Enter 发送，Shift+Enter 换行）..."></textarea>
       <button class="btn primary" id="sendBtn" style="height:44px;padding:0 18px">发送</button>
@@ -367,6 +470,7 @@ layoutBtn.onclick = () => {
 
 const messagesEl = document.getElementById("messages");
 const promptInput = document.getElementById("promptInput");
+const efforts = document.querySelectorAll('input[name="effort"]');
 const sendBtn = document.getElementById("sendBtn");
 const stopBtn = document.getElementById("stopBtn");
 const logBox = document.getElementById("logBox");
@@ -517,21 +621,36 @@ async function sendChat() {
   if (!q || sendBtn.disabled) return;
   promptInput.value = "";
   addBubble("user", q);
-  history.push({ role: "user", content: q });
+  const userMessage = { role: "user", content: q };
 
+  const effort = document.querySelector('input[name="effort"]:checked').value;
   const botDiv = addBubble("assistant", "");
+  const reasoning = document.createElement("details");
+  reasoning.className = "reasoning";
+  reasoning.hidden = true;
+  const summary = document.createElement("summary");
+  const trace = document.createElement("div");
+  trace.className = "reasoning-body";
+  const answer = document.createElement("div");
+  answer.className = "answer";
   const metaEl = document.createElement("div");
   metaEl.className = "msg-meta";
-  metaEl.textContent = "Prefill / 起草中...";
-  botDiv.appendChild(metaEl);
-  const textNode = document.createTextNode("");
-  botDiv.insertBefore(textNode, metaEl);
+  metaEl.textContent = "正在读取上下文…";
+  reasoning.append(summary, trace);
+  botDiv.append(reasoning, answer, metaEl);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
 
   sendBtn.disabled = true;
+  document.getElementById("clearChatBtn").disabled = true;
+  for (const radio of efforts) radio.disabled = true;
   stopBtn.disabled = false;
   abortCtrl = new AbortController();
-
+  document.getElementById("mTtft").textContent = "-- ms";
+  document.getElementById("mDecode").textContent = "-- tok/s";
   let fullText = "";
+  let reasoningText = "";
+  let receivedDone = false;
+  let finalStats = null;
   try {
     const resp = await fetch("/v1/chat/completions", {
       method: "POST",
@@ -539,11 +658,16 @@ async function sendChat() {
       signal: abortCtrl.signal,
       body: JSON.stringify({
         model: "qwen4-35b-a3b-lamq",
-        messages: history,
+        messages: [...history, userMessage],
+        reasoning_effort: effort,
         stream: true,
         max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10) || 6144,
       }),
     });
+    if (!resp.ok) {
+      const problem = await resp.json().catch(() => ({}));
+      throw new Error(problem.error?.message || problem.error || "HTTP " + resp.status);
+    }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
@@ -557,31 +681,59 @@ async function sendChat() {
         for (const line of pkt.split("\n")) {
           if (!line.startsWith("data: ")) continue;
           const payload = line.slice(6).trim();
-          if (payload === "[DONE]") continue;
+          if (payload === "[DONE]") { receivedDone = true; continue; }
           const obj = JSON.parse(payload);
           if (obj.error) throw new Error(obj.error.message || obj.error);
-          const delta = obj.choices?.[0]?.delta?.content;
-          if (delta) {
-            fullText += delta;
-            textNode.nodeValue = fullText;
-            messagesEl.scrollTop = messagesEl.scrollHeight;
+          const delta = obj.choices?.[0]?.delta;
+          if (delta?.reasoning_content || delta?.content) {
+            const follow = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 64;
+            if (delta.reasoning_content) {
+              const followTrace = trace.scrollHeight - trace.scrollTop - trace.clientHeight < 40;
+              reasoningText += delta.reasoning_content;
+              reasoning.hidden = false;
+              trace.append(delta.reasoning_content);
+              summary.textContent = `思考中 · ${effort} · ${reasoningText.length} 字符`;
+              if (followTrace && reasoning.open) trace.scrollTop = trace.scrollHeight;
+            }
+            if (delta.content) {
+              if (!fullText) {
+                if (reasoningText) summary.textContent = `思考过程 · ${effort}`;
+                metaEl.textContent = "正在回答…";
+              }
+              fullText += delta.content;
+              answer.append(delta.content);
+            }
+            if (follow) messagesEl.scrollTop = messagesEl.scrollHeight;
           }
           if (obj.lamq_stats) {
             const s = obj.lamq_stats;
-            if (s.prefill_ms != null) document.getElementById("mTtft").textContent = `${s.prefill_ms.toFixed(0)} ms`;
             if (s.reused_tokens != null && s.delta_tokens != null) {
               document.getElementById("mReuse").textContent = `${s.reused_tokens} 复用 / +${s.delta_tokens}`;
             }
             if (s.decode_tok_s != null) {
-              const speed = s.visible_decode_tok_s == null ? "--" : s.visible_decode_tok_s.toFixed(2);
-              const ttft = (s.first_text_ms ?? s.prefill_ms ?? 0).toFixed(0);
+              const follow = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 64;
+              finalStats = s;
+              const speed = s.visible_decode_tok_s == null
+                ? (s.answer_tokens ? "短答未计速" : "未计速")
+                : s.visible_decode_tok_s.toFixed(2) + " tok/s";
+              const ttft = s.first_text_ms == null ? "--" : s.first_text_ms.toFixed(0);
               document.getElementById("mTtft").textContent = ttft + " ms";
-              document.getElementById("mDecode").textContent = speed + " tok/s";
-              metaEl.textContent = `首字 ${ttft}ms (复用 ${s.reused_tokens ?? 0} + ${s.delta_tokens ?? 0}) · ${speed} tok/s · 最长间隔 ${Math.round(s.max_text_gap_ms ?? 0)}ms · 接受率 ${s.accept_pct ?? "--"}%${s.draft_slack > 0 ? " · 近似 " + s.relaxed_tokens + " 个" : ""} · RSS ${s.peak_rss_mib ?? "--"} MiB`;
+              document.getElementById("mDecode").textContent = speed;
+              if (reasoningText) {
+                const label = s.reasoning_finished ? "思考过程" : "思考未完成";
+                summary.textContent = `${label} · ${effort} · ${s.reasoning_tokens} token · ${(s.reasoning_ms / 1000).toFixed(1)} 秒`;
+              }
+              if (!fullText && !s.cancelled) {
+                answer.textContent = s.reasoning_finished
+                  ? "本轮未生成正文。"
+                  : "思考尚未结束，未生成正文。可提高生成上限或调低思考强度。";
+              }
+              metaEl.textContent = `正文首字 ${ttft} ms · ${speed} · KV 复用 ${s.reused_tokens ?? 0} · 最长间隔 ${Math.round(s.max_text_gap_ms ?? 0)} ms · 接受率 ${s.accept_pct ?? "--"}%${s.draft_slack > 0 ? " · 近似 " + s.relaxed_tokens + " 个" : ""} · RSS ${s.peak_rss_mib ?? "--"} MiB`;
               if (s.gpu_calls || s.npu_calls) metaEl.textContent += ` · GPU ${s.gpu_calls} 次 · NPU ${s.npu_calls} 次`;
               if (s.fc_fallback) metaEl.textContent += ` · CPU 回退 ${s.fc_fallback} 次`;
+              if (follow) messagesEl.scrollTop = messagesEl.scrollHeight;
             } else if (s.prefill_ms != null) {
-              metaEl.textContent = `TTFT ${s.prefill_ms.toFixed(0)}ms (KV复用 ${s.reused_tokens ?? 0} / 增量 ${s.delta_tokens ?? 0}) · 生成中...`;
+              metaEl.textContent = effort === "off" ? "正在生成…" : "正在思考…";
             }
             if (s.accept_pct != null) document.getElementById("mAccept").textContent = `${s.accept_pct}%`;
             if (s.peak_rss_mib != null) document.getElementById("mRss").textContent = `${s.peak_rss_mib} MiB`;
@@ -592,14 +744,22 @@ async function sendChat() {
         }
       }
     }
-    if (fullText) history.push({ role: "assistant", content: fullText });
+    if (!receivedDone || !finalStats) throw new Error("连接提前结束，请重试");
+    if (fullText && !finalStats.cancelled) {
+      const assistantMessage = { role: "assistant", content: fullText };
+      if (reasoningText) assistantMessage.reasoning_content = reasoningText;
+      history.push(userMessage, assistantMessage);
+    }
   } catch (err) {
+    if (reasoningText && !fullText) summary.textContent = "思考已中断 · " + effort;
     if (err.name !== "AbortError") {
       metaEl.textContent = `错误: ${err.message}`;
     } else {
       metaEl.textContent = "已手动停止";
     }
   } finally {
+    document.getElementById("clearChatBtn").disabled = false;
+    for (const radio of efforts) radio.disabled = false;
     sendBtn.disabled = false;
     stopBtn.disabled = true;
     abortCtrl = null;
@@ -612,7 +772,7 @@ stopBtn.onclick = () => {
   if (abortCtrl) abortCtrl.abort();
 };
 promptInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     sendChat();
   }
@@ -863,6 +1023,8 @@ class LamqRuntime:
         return {
             "router_mode": self.cfg["router_mode"],
             "profile": profile_name(self.cfg),
+            "reasoning_effort": DEFAULT_EFFORT,
+            "reasoning_efforts": REASONING_EFFORTS,
             "accelerator": self.active_accel,
             "requested_accelerator": self.cfg.get("accelerator", "cpu"),
             "accel_fallback": self.cfg.get("accelerator","cpu") != self.active_accel,
@@ -978,34 +1140,47 @@ class LamqRuntime:
             return s.encode("utf-8")
         return bytes(self.tok.u2b[c] for c in s if c in self.tok.u2b)
 
-    def build_prompt_ids(self, messages: list) -> list:
-        # Text-only Qwen4 chat_template.jinja with reasoning_effort="off".
-        # Feed user content as ordinary text. Only delimiters can become
-        # control tokens. Preserve generated ids on the normal reuse path.
+    def build_prompt_ids(self, messages: list, effort=DEFAULT_EFFORT) -> list:
+        # Mirror the model's text-only chat_template.jinja. Encode message text
+        # without special tokens so literal tags cannot change channels.
         tok = self.tok
         start = tok.special["<|im_start|>"]
         end = tok.special["<|im_end|>"]
+        close = tok.special["</think>"]
         nl = tok.encode_text("\n")
-        assistant = [start] + tok.encode_text("assistant\n") + [tok.special["<think>"],tok.special["</think>"]]
-        ids = [start] + tok.encode_text("system\nReasoning effort is set to off.") + [end] + nl
+        assistant = [start] + tok.encode_text("assistant\n") + [tok.special["<think>"]]
+        ids = [start] + tok.encode_text(f"system\nReasoning effort is set to {effort}.") + [end] + nl
+
+        def text(value):
+            if value is None:
+                return ""
+            if isinstance(value, list):
+                return "".join(x if isinstance(x, str) else (x.get("text") or "") for x in value)
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
         for m in messages:
             role = m.get("role", "user")
-            if role == "developer": role = "system"
-            content = m.get("content") or ""
-            if isinstance(content,list):
-                content = "".join(x if isinstance(x,str) else (x.get("text","") or "") for x in content)
-            elif not isinstance(content,str):
-                content = json.dumps(content,ensure_ascii=False)
+            if role == "developer":
+                role = "system"
+            content = text(m.get("content"))
             if role == "assistant":
                 ids.extend(assistant)
-                cached = self.assistant_tok_cache.get(content)
-                ids.extend(cached if cached is not None else tok.encode_text(content.strip()))
+                reasoning = text(m.get("reasoning_content", m.get("reasoning")))
+                cached = self.assistant_tok_cache.get((reasoning, content))
+                if cached is not None:
+                    ids.extend(cached)
+                else:
+                    ids.extend(tok.encode_text(reasoning.strip()))
+                    ids.append(close)
+                    ids.extend(tok.encode_text(content.strip()))
             else:
                 ids.append(start)
-                ids.extend(tok.encode_text(role+"\n"+content+("\n" if role=="tool" else "")))
+                ids.extend(tok.encode_text(role + "\n" + content + ("\n" if role == "tool" else "")))
             ids.append(end)
             ids.extend(nl)
         ids.extend(assistant)
+        if effort == "off":
+            ids.append(close)
         return ids
 
 
@@ -1036,6 +1211,7 @@ def make_handler(rt: LamqRuntime):
                 body = HTML_PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -1097,16 +1273,17 @@ def make_handler(rt: LamqRuntime):
                     raise ValueError("messages must be a nonempty list")
                 if not all(isinstance(m,dict) and isinstance(m.get("role"),str) for m in data["messages"]):
                     raise ValueError("invalid message")
+                effort = reasoning_effort(data)
                 max_tok = int(data.get("max_tokens", rt.cfg["max_tokens"]))
                 max_tok = max(1, min(6144, max_tok))
                 messages = list(data.get("messages", []))
-                prompt_ids = rt.build_prompt_ids(messages)
+                prompt_ids = rt.build_prompt_ids(messages, effort)
                 max_seq = int(rt.cfg.get("max_seq", 65536))
                 # Auto sliding-window trim if approaching max_seq (preserves system prompt if present)
                 while len(prompt_ids) + max_tok + 16 >= max_seq and len(messages) > 1:
                     drop_idx = 1 if (messages[0].get("role") == "system" and len(messages) > 2) else 0
                     messages.pop(drop_idx)
-                    prompt_ids = rt.build_prompt_ids(messages)
+                    prompt_ids = rt.build_prompt_ids(messages, effort)
                 if len(prompt_ids)+16 >= max_seq:
                     raise ValueError("prompt exceeds context size")
                 max_tok=min(max_tok, max_seq-len(prompt_ids)-16)
@@ -1129,18 +1306,44 @@ def make_handler(rt: LamqRuntime):
                 rt.ensure_daemon()
                 p = rt.proc
                 request_start = time.perf_counter()
-                first_text_at = last_text_at = None
+                first_reasoning_at = first_text_at = last_text_at = None
                 first_chunk_tokens = 0
                 max_gap = 0.0
                 ids_csv = ",".join(map(str, prompt_ids))
                 p.stdin.write(f"GEN {max_tok} {ids_csv}\n")
                 p.stdin.flush()
 
-                stats = {"profile": profile_name(rt.cfg), "draft_slack": rt.cfg.get("draft_slack", 0)}
-                collected = []
-                collected_ids = []
-                utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
+                stats = {"reasoning_effort": effort, "profile": profile_name(rt.cfg), "draft_slack": rt.cfg.get("draft_slack", 0)}
+                reply = ReplyDecoder(rt, effort)
                 saw_eos = False
+
+                def emit_token(tid):
+                    nonlocal first_text_at, first_chunk_tokens, last_text_at, max_gap
+                    nonlocal first_reasoning_at, client_disconnected
+                    field, piece = reply.feed(tid)
+                    if not piece:
+                        return
+                    now = time.perf_counter()
+                    if field == "content":
+                        if first_text_at is None:
+                            first_text_at = now
+                            first_chunk_tokens = reply.counts["content"]
+                        if last_text_at is not None:
+                            max_gap = max(max_gap, now - last_text_at)
+                        last_text_at = now
+                    elif first_reasoning_at is None:
+                        first_reasoning_at = now
+                    if stream and not client_disconnected:
+                        try:
+                            write_sse({
+                                "id": req_id, "object": "chat.completion.chunk", "created": created,
+                                "model": "qwen4-35b-a3b-lamq",
+                                "choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}],
+                            })
+                        except OSError:
+                            client_disconnected = True
+                            rt.cancel_current()
+
                 if stream:
                     self.close_connection = True
                     self.send_response(200)
@@ -1190,41 +1393,10 @@ def make_handler(rt: LamqRuntime):
                             continue
                         if saw_eos:
                             continue
-                        collected_ids.append(tid)
-                        piece = utf8_dec.decode(rt.token_to_bytes(tid), final=False)
-                        if piece:
-                            now = time.perf_counter()
-                            if first_text_at is None:
-                                first_text_at = now
-                                first_chunk_tokens = len(collected_ids)
-                            if last_text_at is not None:
-                                max_gap = max(max_gap, now - last_text_at)
-                            last_text_at = now
-                            collected.append(piece)
-                            if stream and not client_disconnected:
-                                try:
-                                    write_sse({
-                                        "id": req_id, "object": "chat.completion.chunk", "created": created,
-                                        "model": "qwen4-35b-a3b-lamq",
-                                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
-                                    })
-                                except Exception:
-                                    client_disconnected = True
-                                    rt.cancel_current()
+                        emit_token(tid)
                     elif s.startswith("DONE "):
+                        emit_token(None)
                         finished_at = time.perf_counter()
-                        tail_piece = utf8_dec.decode(b"", final=True)
-                        if tail_piece:
-                            collected.append(tail_piece)
-                            if stream and not client_disconnected:
-                                try:
-                                    write_sse({
-                                        "id": req_id, "object": "chat.completion.chunk", "created": created,
-                                        "model": "qwen4-35b-a3b-lamq",
-                                        "choices": [{"index": 0, "delta": {"content": tail_piece}, "finish_reason": None}],
-                                    })
-                                except Exception:
-                                    client_disconnected = True
                         kv = _parse_kv_line(s)
                         rt.active_accel = active_path(kv)
                         rt.last_hw = {key:int(kv.get(key,0)) for key in ("gpu_calls","npu_calls","fc_fallback","npu_z","gpu_hint","npu_shared","lane_retry","hint_reads","hint_hits","npu_trunk","pack_hits","pack_made","pack_eligible","wide_rounds","peak_draft")}
@@ -1239,22 +1411,36 @@ def make_handler(rt: LamqRuntime):
                         stats["relaxed_tokens"] = int(kv.get("relaxed", 0))
                         stats["drafted_tokens"] = int(kv.get("drafted", 0))
                         stats["decode_tokens"] = int(kv.get("tokens", 0))
-                        stats["completion_tokens"] = len(collected_ids)
-                        # Time to the first decodable UTF-8 text, then only
-                        # count output tokens after that chunk. The last
-                        # sampling interval is included, the stop ID isn't.
-                        visible = len(collected_ids) - first_chunk_tokens if first_text_at is not None else 0
+                        stats["completion_tokens"] = len(reply.ids)
+                        stats["reasoning_tokens"] = reply.counts["reasoning_content"]
+                        stats["answer_tokens"] = reply.counts["content"]
+                        stats["reasoning_finished"] = not reply.thinking
+                        stats["first_reasoning_ms"] = (
+                            round((first_reasoning_at - request_start) * 1000, 1)
+                            if first_reasoning_at is not None else None
+                        )
+                        stats["reasoning_ms"] = (
+                            round(((reply.reasoning_end or finished_at) - first_reasoning_at) * 1000, 1)
+                            if first_reasoning_at is not None else 0.0
+                        )
+                        # Only final-answer text after the first decodable chunk
+                        # contributes to the archived visible throughput metric.
+                        visible = reply.counts["content"] - first_chunk_tokens if first_text_at is not None else 0
                         elapsed = finished_at - first_text_at if first_text_at is not None else 0.0
                         stats["visible_decode_tokens"] = visible
                         stats["visible_decode_ms"] = round(elapsed * 1000, 3)
-                        stats["visible_decode_tok_s"] = round(visible / elapsed, 3) if visible and elapsed > 0 else None
+                        # MTP can flush a whole short answer and EOS together.
+                        # A sub-100 ms window mostly measures pipe/HTTP overhead.
+                        stats["visible_decode_tok_s"] = (
+                            round(visible / elapsed, 3) if visible >= 2 and elapsed >= 0.1 else None
+                        )
                         stats["first_text_ms"] = round((first_text_at-request_start)*1000, 1) if first_text_at else None
                         stats["max_text_gap_ms"] = round(max_gap*1000, 1)
                         stats["generation_ms"] = round((finished_at-request_start)*1000, 1)
                         stats["eos"] = saw_eos
                         stats["cancelled"] = bool(int(kv.get("cancelled", 0)))
                         stats["rounds"] = int(kv.get("rounds", 0))
-                        if stats["decode_tokens"]+1 != len(collected_ids) + int(saw_eos):
+                        if stats["decode_tokens"]+1 != len(reply.ids) + int(saw_eos):
                             raise RuntimeError("incomplete token stream")
                         stats["prefill_ms"] = float(kv.get("prefill_ms", stats.get("prefill_ms", 0.0)))
                         stats["prefill_tok_s"] = float(kv.get("prefill_tok_s", stats.get("prefill_tok_s", 0.0)))
@@ -1277,16 +1463,21 @@ def make_handler(rt: LamqRuntime):
                         stats["log_line"] = (
                             f"[DONE] {kv.get('tokens')} tok ({kv.get('rounds')} rnd) | "
                             f"{stats['decode_tok_s']:.2f} tok/s | acc={stats['accept_pct']:.1f}% | "
-                            f"TTFT={stats['prefill_ms']:.0f}ms (reuse={stats['reused_tokens']}+d={stats['delta_tokens']}) | "
+                            f"effort={effort} thought={stats['reasoning_tokens']} answer={stats['answer_tokens']} | "
+                            f"prefill={stats['prefill_ms']:.0f}ms (reuse={stats['reused_tokens']}+d={stats['delta_tokens']}) | "
                             f"KV={rt.kv_stats['used']}/{rt.kv_stats['slots']}p(m={rt.kv_stats['misses']},w={rt.kv_stats['written']}) | "
                             f"cold={stats['cold_mb_tok']:.1f}MB/tok | RSS={stats['peak_rss_mib']:.0f}MiB"
                         )
                         break
 
                 finish_reason = "stop" if saw_eos or stats["cancelled"] else "length"
-                full_reply = "".join(collected)
-                if full_reply and collected_ids:
-                    rt.assistant_tok_cache[full_reply] = collected_ids
+                message = reply.message()
+                if message["content"] and not reply.thinking and not stats["cancelled"]:
+                    # Reproduce the exact assistant prefix, including the original
+                    # boundary ID. Two identical answers may have different traces.
+                    key = (message.get("reasoning_content", ""), message["content"])
+                    prefix = [rt.tok.special["</think>"]] if effort == "off" else []
+                    rt.assistant_tok_cache[key] = prefix + reply.ids
                     if len(rt.assistant_tok_cache) > 32:
                         rt.assistant_tok_cache.pop(next(iter(rt.assistant_tok_cache)))
 
@@ -1301,11 +1492,10 @@ def make_handler(rt: LamqRuntime):
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
                 else:
-                    full = "".join(collected)
                     self._send_json(200, {
                         "id": req_id, "object": "chat.completion", "created": created,
                         "model": "qwen4-35b-a3b-lamq",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": full}, "finish_reason": finish_reason}],
+                        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
                         "lamq_stats": stats,
                     })
             except Exception as e:

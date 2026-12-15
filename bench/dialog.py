@@ -15,7 +15,8 @@ def read(name):
 def turn(base, history, limit, number):
     body = json.dumps({
         "model": "qwen4-35b-a3b-lamq", "stream": True, "max_tokens": limit,
-        "messages": history,
+        # The archived throughput runs used the no-thinking template.
+        "messages": history, "reasoning_effort": "off",
     }, ensure_ascii=False).encode("utf-8")
     req = Request(base + "/v1/chat/completions", body, {"Content-Type": "application/json"})
     texts, times, stats = [], [], {}
@@ -40,13 +41,15 @@ def turn(base, history, limit, number):
                     times.append(time.perf_counter() - start)
                 finish = choice.get("finish_reason") or finish
     elapsed = time.perf_counter() - start
+    if stats.get("reasoning_effort", "off") != "off" or stats.get("reasoning_tokens", 0):
+        raise RuntimeError("Reference workload requires reasoning_effort=off")
     if not done or not texts or "visible_decode_tokens" not in stats:
         raise RuntimeError("No complete LAMQ stream, text or visible token count")
     return {
         "turn": number, "answer": "".join(texts), "finish": finish,
         "visible_tokens": stats["visible_decode_tokens"], "decode_s": elapsed - times[0],
         "first_text_s": times[0], "gap_s": max((b-a for a, b in zip(times, times[1:])), default=0),
-        **{k: stats.get(k) for k in ("profile", "accelerator", "reused_tokens",
+        **{k: stats.get(k) for k in ("profile", "accelerator", "reasoning_effort", "reused_tokens",
                                       "drafted_tokens", "rounds", "relaxed_tokens")},
     }
 

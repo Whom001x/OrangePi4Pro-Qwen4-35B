@@ -5,6 +5,7 @@
 ![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. A three-turn Turbo run reached 3.95 tokens per second.](docs/orange-pi.svg)
 
 <p align="center">
+  <a href="docs/voice.md#installation">Offline voice</a> ·
   <a href="#reasoning-modes">Reasoning</a> ·
   <a href="#three-turn-benchmarks">Results</a> ·
   <a href="#how-optane-fits-in">Storage layout</a> ·

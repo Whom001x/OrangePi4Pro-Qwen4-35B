@@ -26,6 +26,9 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from chat_opi import LightQwenTokenizer  # noqa: E402
+from voice import VoiceInput
+
+voice = VoiceInput()
 
 # The API and web presets use the same profile definitions. The configured
 # 65K context, model, storage paths and output limit are shared by both.
@@ -286,6 +289,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .efforts small { display: block; }
     .composer textarea { min-width: 0; }
   }
+  .voice-panel:not([hidden]) {
+    display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap;
+    background: var(--panel); padding: 9px 16px 0; color: #b9c9dd; font-size: 12px;
+  }
+  .voice-tools, .voice-auto, .voice-btn { display: flex; align-items: center; gap: 8px; }
+  .voice-tools { flex-wrap: wrap; }
+  .voice-tools [hidden] { display: none; }
+  .voice-btn { font-weight: 600; border-color: #327765; color: #84efca; background: #123731; }
+  .voice-btn.recording { border-color: #e57979; color: #ffd3d3; background: #552130; }
+  .voice-tools select { padding: 6px; color: var(--text); background: var(--bg); border: 1px solid #42577a; border-radius: 7px; }
+  .voice-auto { cursor: pointer; gap: 5px; min-height: 30px; }
+  .voice-auto input { accent-color: var(--accent); margin: 0; }
+  #voiceStatus { overflow-wrap: anywhere; }
+  .voice-panel.active #voiceStatus { color: #8ddcfe; }
+  @media (max-width: 610px) {
+    .app .device-pane { max-height: 19dvh; }
+    .voice-panel:not([hidden]) { padding: 6px 12px 0; gap: 4px; }
+    .voice-tools { gap: 5px; }
+    .voice-tools select { font-size: 12px; }
+    #voiceStatus { font-size: 11px; }
+  }
 </style>
 </head>
 <body>
@@ -450,6 +474,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label><input type="radio" name="effort" value="high" checked><span>深度 <small>high</small></span></label>
         <label><input type="radio" name="effort" value="xhigh"><span>极深 <small>xhigh</small></span></label>
       </div>
+    </div>
+    <div id="voicePanel" class="voice-panel" hidden>
+      <div class="voice-tools">
+        <button id="voiceBtn" class="btn voice-btn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/>
+          </svg><span id="voiceLabel">说话</span>
+        </button>
+        <select id="voiceSource" aria-label="语音来源">
+          <option value="web">本机麦克风</option>
+          <option value="board">板载麦克风</option>
+          <option value="file">录音文件</option>
+        </select>
+        <label class="voice-auto"><input type="checkbox" id="voiceAuto" checked>说完发送</label>
+        <button id="voiceCancel" type="button" class="btn danger" hidden>取消</button>
+        <input id="voiceFile" type="file" accept="audio/*" capture hidden>
+      </div>
+      <span id="voiceStatus" role="status" aria-live="polite"></span>
     </div>
     <div class="composer">
       <textarea id="promptInput" rows="2" placeholder="输入问题（Enter 发送，Shift+Enter 换行）..."></textarea>
@@ -781,6 +823,10 @@ promptInput.addEventListener("keydown", (e) => {
 </body>
 </html>
 """
+
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice.js"), encoding="utf8") as _js:
+    HTML_PAGE = HTML_PAGE.replace("</script>", "\n" + _js.read() + "\n</script>")
 
 
 def read_device_telemetry(eng_cfg: dict, busy: bool) -> dict:
@@ -1195,6 +1241,7 @@ def make_handler(rt: LamqRuntime):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1215,6 +1262,8 @@ def make_handler(rt: LamqRuntime):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path == "/api/voice":
+                self._send_json(200, voice.status(self))
             elif path == "/api/device":
                 self._send_json(200, read_device_telemetry(rt.get_public_cfg(), rt.busy))
             elif path == "/v1/models":
@@ -1227,6 +1276,9 @@ def make_handler(rt: LamqRuntime):
 
         def do_POST(self):
             path = urlparse(self.path).path
+            if path.startswith("/api/voice/"):
+                voice.post(self, path, rt)
+                return
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
@@ -1591,6 +1643,7 @@ def main():
         httpd.serve_forever()
     finally:
         httpd.server_close()
+        voice.asr.close()
         rt._stop_daemon()
 
 

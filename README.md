@@ -5,6 +5,7 @@
 ![Orange Pi 4 Pro 上运行 Qwen4-35B-A3B，4 GB 内存和 16 GB Intel 傲腾，Turbo 三轮对话实测 3.95 token/s](docs/orange-pi.svg)
 
 <p align="center">
+  <a href="docs/voice.md">离线语音</a> ·
   <a href="#思考模式">思考模式</a> ·
   <a href="#三轮中文对话实测">对话实测</a> ·
   <a href="#傲腾怎么用">傲腾存储</a> ·

@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+  <title id="title">Orange Pi 4 Pro × Qwen4-35B-A3B</title>
+  <desc id="desc">4 GB of RAM, a 35B MoE model and 3.95 visible tokens per second in a three-turn Turbo run with NVMe storage and accelerator plugins.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".25">
+      <stop stop-color="#0b1721"/>
+      <stop offset=".58" stop-color="#10232c"/>
+      <stop offset="1" stop-color="#123c40"/>
+    </linearGradient>
+    <linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="505" x2="935">
+      <stop stop-color="#0f1f29"/>
+      <stop offset=".63" stop-color="#10232c" stop-opacity=".91"/>
+      <stop offset="1" stop-color="#10232c" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ceramic" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#344755"/>
+      <stop offset="1" stop-color="#13212f"/>
+    </linearGradient>
+    <linearGradient id="oxide" x2=".8" y2="1">
+      <stop stop-color="#ffa55c"/>
+      <stop offset="1" stop-color="#ff7138"/>
+    </linearGradient>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.25" fill="#95cbc4" opacity=".2"/>
+    </pattern>
+    <pattern id="contacts" width="12" height="18" patternUnits="userSpaceOnUse">
+      <rect width="6" height="17" x="3" y="0" rx="2" fill="#e5c29b"/>
+      <rect width="6" height="4" x="3" y="9" fill="#ffedc6"/>
+    </pattern>
+    <g id="pins">
+      <rect width="144" height="18" x="-72" y="-108" fill="url(#contacts)"/>
+      <rect width="144" height="18" x="-72" y="90" fill="url(#contacts)"/>
+    </g>
+    <g id="traces" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round">
+      <path d="M-66-96v-40l-54-54v-175m66 269v-47l-51-51v-83M-42-96v-57l-19-19v-73"/>
+      <path d="M-30-96v-62l-18-18v-28m30 108v-91l31-31v-145M-6-96v-85l34-34v-67"/>
+      <path d="M6-96v-78l37-37v-25m-25 140v-49l59-59v-164M30-96v-43l61-61v-66M42-96v-37l100-100v-80"/>
+      <path d="M54-96v-31l132-132h59M66-96v-25l122-122h162"/>
+      <g fill="#153941" stroke-width="3">
+        <circle cx="-61" cy="-245" r="5"/><circle cx="-48" cy="-204" r="5"/>
+        <circle cx="43" cy="-236" r="5"/><circle cx="91" cy="-266" r="5"/>
+        <circle cx="245" cy="-259" r="5"/><circle cx="28" cy="-282" r="5"/>
+      </g>
+    </g>
+    <clipPath id="border"><rect width="1280" height="320" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#border)">
+    <rect width="1280" height="320" fill="url(#sky)"/>
+
+    <g transform="translate(1060 171) matrix(.94 .55 -.94 .55 0 0)">
+      <use xlink:href="#traces" color="#3a7c7a"/>
+      <use xlink:href="#traces" transform="rotate(90)" color="#388b82"/>
+      <use xlink:href="#traces" transform="rotate(180)" color="#336866"/>
+      <use xlink:href="#traces" transform="rotate(270)" color="#2d6063"/>
+      <g fill="none" stroke="#6be2c5" stroke-width="3">
+        <path d="M54-96v-31l132-132h59M96 30h43l61 61h66M30 96v62l18 18v28M-96 42h-57l-19 19h-73"/>
+        <circle cx="48" cy="204" r="6"/><circle cx="-245" cy="61" r="6"/>
+      </g>
+      <rect x="-114" y="-114" width="228" height="228" rx="16" fill="#0b1d26" opacity=".74"/>
+      <use xlink:href="#pins"/><use xlink:href="#pins" transform="rotate(90)"/>
+      <rect x="-94" y="-94" width="188" height="188" rx="14" fill="#bc4c25" stroke="#091a20" stroke-width="2"/>
+    </g>
+    <g transform="translate(1060 158) matrix(.94 .55 -.94 .55 0 0)">
+      <rect x="-94" y="-94" width="188" height="188" rx="14" fill="url(#oxide)" stroke="#ffbe85" stroke-width="2"/>
+      <rect x="-83" y="-83" width="166" height="166" rx="9" fill="none" stroke="#fde3bf" stroke-width="1.5"/>
+      <rect x="-69" y="-69" width="138" height="138" rx="8" fill="#101e26"/>
+      <rect x="-74" y="-74" width="138" height="138" rx="8" fill="url(#ceramic)" stroke="#536674" stroke-width="2"/>
+      <circle cx="-61" cy="-61" r="4" fill="#8ba6af"/>
+      <g text-anchor="middle" font-family="Arial, Helvetica, sans-serif" fill="#fff8e8" font-weight="700">
+        <text x="-5" y="1" font-size="40">A733</text>
+        <text x="-4" y="27" font-size="15" letter-spacing="3" fill="#a5d2d0">ARM64</text>
+      </g>
+    </g>
+    <rect x="505" width="430" height="320" fill="url(#shade)"/>
+    <rect width="855" height="320" fill="url(#grid)"/>
+    <g font-family="Arial, Helvetica, sans-serif" font-weight="bold">
+      <g transform="translate(56 50)" fill="#ff8c47">
+        <path d="M0 6h8v22H0zm13-6h8v28h-8zm13 12h8v16h-8z"/>
+      </g>
+      <text x="111" y="74" font-size="28" letter-spacing="2.2" fill="#f4f7ee">ORANGE PI 4 PRO<tspan fill="#ff9154">  ×  </tspan>QWEN4-35B-A3B</text>
+      <g font-size="108" letter-spacing="-4">
+        <text x="50" y="204" fill="#ff9557">4<tspan dx="9" font-size="80" letter-spacing="-2">GB</tspan></text>
+        <text x="303" y="204" fill="#f4f7ee">35B</text>
+        <text x="558" y="204" fill="#72efd1">3.95<tspan dx="10" font-size="39" letter-spacing="-1">tok/s</tspan></text>
+      </g>
+      <path d="M264 129v125m252-125v125" fill="none" stroke="#43606a" stroke-width="2"/>
+      <g font-size="22" letter-spacing="2.4" fill="#b8cfd1">
+        <text x="57" y="254">BOARD RAM</text>
+        <text x="309" y="254">MoE MODEL</text>
+        <text x="565" y="254">TURBO · 3 TURNS</text>
+      </g>
+    </g>
+  </g>
+</svg>

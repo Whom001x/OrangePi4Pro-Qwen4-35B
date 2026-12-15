@@ -36,4 +36,6 @@ Run `python3 bench/dialog.py --reference` offline, or `python3 bench/dialog.py b
 
 The archived Turbo runs reached 3.836 and 3.950 visible tokens/s on two sets of prompts with optional GPU/NPU plugins and precomputed caches. These are historical single runs. The strict profile uses full expert verification. Turbo includes approximate draft acceptance and expert pruning. Please report the active path from `/api/device` when contributing results.
 
+The board still has idle GPU and NPU time. A separate, earlier profiling run measured 8.91% average GPU load and 1.054 seconds of NPU execution in a 41.83-second decode window. These metrics cannot establish a DRAM bandwidth limit or predict a speedup. A separate strict run reached about 3.16 tokens/s. The goals of 4 tokens/s in strict mode and 8 in Turbo remain open. See the [measurements](../bench/README.md#硬件采样).
+
 See [CONTRIBUTING](../CONTRIBUTING.md) for development priorities and [NOTICE](../NOTICE.md) for attribution.

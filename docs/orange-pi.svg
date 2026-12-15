@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
   <title id="title">Orange Pi 4 Pro × Qwen4-35B-A3B</title>
-  <desc id="desc">4 GB of RAM, a 35B MoE model and 3.95 visible tokens per second in a three-turn Turbo run with NVMe storage and accelerator plugins.</desc>
+  <desc id="desc">4 GB of RAM, 16 GB Intel Optane NVMe storage, a 35B MoE model and 3.95 visible tokens per second in a three-turn Turbo run with accelerator plugins.</desc>
   <defs>
     <linearGradient id="sky" x2="1" y2=".25">
       <stop stop-color="#0b1721"/>
       <stop offset=".58" stop-color="#10232c"/>
       <stop offset="1" stop-color="#123c40"/>
     </linearGradient>
-    <linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="505" x2="935">
+    <linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="505" x2="961">
       <stop stop-color="#0f1f29"/>
       <stop offset=".63" stop-color="#10232c" stop-opacity=".91"/>
       <stop offset="1" stop-color="#10232c" stop-opacity="0"/>
@@ -47,7 +47,7 @@
   <g clip-path="url(#border)">
     <rect width="1280" height="320" fill="url(#sky)"/>
 
-    <g transform="translate(1060 171) matrix(.94 .55 -.94 .55 0 0)">
+    <g transform="translate(1080 171) matrix(.94 .55 -.94 .55 0 0)">
       <use xlink:href="#traces" color="#3a7c7a"/>
       <use xlink:href="#traces" transform="rotate(90)" color="#388b82"/>
       <use xlink:href="#traces" transform="rotate(180)" color="#336866"/>
@@ -60,7 +60,7 @@
       <use xlink:href="#pins"/><use xlink:href="#pins" transform="rotate(90)"/>
       <rect x="-94" y="-94" width="188" height="188" rx="14" fill="#bc4c25" stroke="#091a20" stroke-width="2"/>
     </g>
-    <g transform="translate(1060 158) matrix(.94 .55 -.94 .55 0 0)">
+    <g transform="translate(1080 158) matrix(.94 .55 -.94 .55 0 0)">
       <rect x="-94" y="-94" width="188" height="188" rx="14" fill="url(#oxide)" stroke="#ffbe85" stroke-width="2"/>
       <rect x="-83" y="-83" width="166" height="166" rx="9" fill="none" stroke="#fde3bf" stroke-width="1.5"/>
       <rect x="-69" y="-69" width="138" height="138" rx="8" fill="#101e26"/>
@@ -71,23 +71,25 @@
         <text x="-4" y="27" font-size="15" letter-spacing="3" fill="#a5d2d0">ARM64</text>
       </g>
     </g>
-    <rect x="505" width="430" height="320" fill="url(#shade)"/>
-    <rect width="855" height="320" fill="url(#grid)"/>
+    <rect x="505" width="456" height="320" fill="url(#shade)"/>
+    <rect width="895" height="320" fill="url(#grid)"/>
     <g font-family="Arial, Helvetica, sans-serif" font-weight="bold">
       <g transform="translate(56 50)" fill="#ff8c47">
         <path d="M0 6h8v22H0zm13-6h8v28h-8zm13 12h8v16h-8z"/>
       </g>
       <text x="111" y="74" font-size="28" letter-spacing="2.2" fill="#f4f7ee">ORANGE PI 4 PRO<tspan fill="#ff9154">  ×  </tspan>QWEN4-35B-A3B</text>
-      <g font-size="108" letter-spacing="-4">
-        <text x="50" y="204" fill="#ff9557">4<tspan dx="9" font-size="80" letter-spacing="-2">GB</tspan></text>
-        <text x="303" y="204" fill="#f4f7ee">35B</text>
-        <text x="558" y="204" fill="#72efd1">3.95<tspan dx="10" font-size="39" letter-spacing="-1">tok/s</tspan></text>
+      <g font-size="84" letter-spacing="-3">
+        <text x="53" y="201" fill="#ff9557">4<tspan dx="6" font-size="59" letter-spacing="-2">GB</tspan></text>
+        <text x="237" y="201" fill="#ffca85">16<tspan dx="6" font-size="59" letter-spacing="-2">GB</tspan></text>
+        <text x="467" y="201" fill="#f4f7ee">35B</text>
+        <text x="661" y="201" fill="#72efd1">3.95<tspan dx="8" font-size="31" letter-spacing="-1">tok/s</tspan></text>
       </g>
-      <path d="M264 129v125m252-125v125" fill="none" stroke="#43606a" stroke-width="2"/>
-      <g font-size="22" letter-spacing="2.4" fill="#b8cfd1">
-        <text x="57" y="254">BOARD RAM</text>
-        <text x="309" y="254">MoE MODEL</text>
-        <text x="565" y="254">TURBO · 3 TURNS</text>
+      <path d="M211 133v116m229-116v116m194-116v116" fill="none" stroke="#43606a" stroke-width="2"/>
+      <g font-size="20" letter-spacing="1.55" fill="#c4d9d9">
+        <text x="57" y="248">BOARD RAM</text>
+        <text x="241" y="248">INTEL OPTANE</text>
+        <text x="471" y="248">MoE MODEL</text>
+        <text x="666" y="248">TURBO · 3 TURNS</text>
       </g>
     </g>
   </g>

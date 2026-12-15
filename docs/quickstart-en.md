@@ -1,6 +1,8 @@
+[Full English README](../README.en.md) · [Optane layout](../README.en.md#how-optane-fits-in) · [简体中文](../README.md)
+
 # Running on an Orange Pi 4 Pro
 
-This independent project runs the split Qwen4-35B-A3B LookAtMyQuant model on an Allwinner A733 board with 4 GB of system memory. It streams expert weights from storage. Use a 64-bit Linux installation with ARM NEON, FP16, dot product instructions, io_uring and a local filesystem supporting direct I/O. The default build does not use vendor accelerator libraries.
+This independent project runs the split Qwen4-35B-A3B LookAtMyQuant model on an Allwinner A733 board with 4 GB of system memory. The test board kept 9.20 GB of cold-expert files on a 16 GB Intel Optane NVMe drive and packed layer weights on an SD card. Use a 64-bit Linux installation with ARM NEON, FP16, dot product instructions, io_uring and a local filesystem supporting direct I/O. The default build does not use vendor accelerator libraries.
 
 ## CPU build
 
@@ -36,6 +38,6 @@ Run `python3 bench/dialog.py --reference` offline, or `python3 bench/dialog.py b
 
 The archived Turbo runs reached 3.836 and 3.950 visible tokens/s on two sets of prompts with optional GPU/NPU plugins and precomputed caches. These are historical single runs. The strict profile uses full expert verification. Turbo includes approximate draft acceptance and expert pruning. Please report the active path from `/api/device` when contributing results.
 
-The board still has idle GPU and NPU time. A separate, earlier profiling run measured 8.91% average GPU load and 1.054 seconds of NPU execution in a 41.83-second decode window. These metrics cannot establish a DRAM bandwidth limit or predict a speedup. A separate strict run reached about 3.16 tokens/s. The goals of 4 tokens/s in strict mode and 8 in Turbo remain open. See the [measurements](../bench/README.md#硬件采样).
+The board still has idle GPU and NPU time. A separate, earlier profiling run measured 8.91% average GPU load and 1.054 seconds of NPU execution in a 41.83-second decode window. These metrics cannot establish a DRAM bandwidth limit or predict a speedup. A separate strict run reached about 3.16 tokens/s. The goals of 4 tokens/s in strict mode and 8 in Turbo remain open. See the [measurements](../bench/README.en.md#hardware-profile).
 
-See [CONTRIBUTING](../CONTRIBUTING.md) for development priorities and [NOTICE](../NOTICE.md) for attribution.
+See [CONTRIBUTING](../CONTRIBUTING.md#english) for development priorities and [NOTICE](../NOTICE.md) for attribution.

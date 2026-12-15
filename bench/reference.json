@@ -1,0 +1,84 @@
+{
+  "brief": [
+    {
+      "turn": 1,
+      "answer": "小周，包裹在一楼前台，周五下班前记得取，记得带工牌。",
+      "visible_tokens": 18,
+      "decode_s": 5.440366,
+      "first_text_s": 8.433041,
+      "gap_s": 0.967216,
+      "finish": "stop",
+      "reused_tokens": 0,
+      "drafted_tokens": 26,
+      "rounds": 6,
+      "relaxed_tokens": 1
+    },
+    {
+      "turn": 2,
+      "answer": "小周，包裹在二楼资料室，最晚周四中午去取，记得带工牌。",
+      "visible_tokens": 20,
+      "decode_s": 4.707818,
+      "first_text_s": 6.748554,
+      "gap_s": 0.963179,
+      "finish": "stop",
+      "reused_tokens": 70,
+      "drafted_tokens": 25,
+      "rounds": 5,
+      "relaxed_tokens": 0
+    },
+    {
+      "turn": 3,
+      "answer": "我替小周去取包裹，地点在二楼资料室，最晚周四中午，记得带工牌。",
+      "visible_tokens": 23,
+      "decode_s": 5.755242,
+      "first_text_s": 6.471933,
+      "gap_s": 1.169163,
+      "finish": "stop",
+      "reused_tokens": 124,
+      "drafted_tokens": 30,
+      "rounds": 6,
+      "relaxed_tokens": 0
+    }
+  ],
+  "handoff": [
+    {
+      "turn": 1,
+      "answer": "以下是几个简短版本，你可以挑一个用：\n\n**版本一（简洁）**\n\n> 小周，你的包裹已放一楼前台，周五下班前记得取走，记得带工牌。\n\n**版本二（更口语化）**\n\n> 小周，包裹在一楼前台，周五下班前记得去拿，记得带工牌。\n\n**版本三（带提醒格式）**\n\n> 小周，包裹放一楼前台，周五下班前记得取走，记得带工牌。\n\n如果想再短一点，可以合并成：\n\n> 小周，包裹在一楼前台，周五下班前记得取走，记得带工牌。\n\n要不要我加上\"取件时间\"或\"取件人\"的提醒？",
+      "visible_tokens": 156,
+      "decode_s": 41.398147,
+      "first_text_s": 7.816842,
+      "gap_s": 1.673062,
+      "finish": "stop",
+      "reused_tokens": 0,
+      "drafted_tokens": 175,
+      "rounds": 46,
+      "relaxed_tokens": 14
+    },
+    {
+      "turn": 2,
+      "answer": "更新后的提醒：\n\n> 小周，你的包裹已放二楼资料室，最晚周四中午记得取走，记得带工牌。\n\n几个小变体：\n\n> 小周，包裹在二楼资料室，最晚周四中午记得取走，记得带工牌。\n\n> 小周，包裹放二楼资料室，最晚周四中午记得取走，记得带工牌。\n\n要不要我把\"取件时间\"和\"取件人\"单独列出来？",
+      "visible_tokens": 104,
+      "decode_s": 23.779093,
+      "first_text_s": 5.746726,
+      "gap_s": 1.41541,
+      "finish": "stop",
+      "reused_tokens": 206,
+      "drafted_tokens": 96,
+      "rounds": 27,
+      "relaxed_tokens": 3
+    },
+    {
+      "turn": 3,
+      "answer": "第一人称，从\"我\"的角度：\n\n> 我要去二楼资料室，最晚周四中午前到，记得带工牌。\n\n几个变体：\n\n> 我要去二楼资料室拿，最晚周四中午前到，记得带工牌。\n\n> 我要去二楼资料室，周四中午前到，记得带工牌。\n\n要不要我把\"去哪儿、什么时候、带什么\"拆成三行，方便你直接照着做？",
+      "visible_tokens": 97,
+      "decode_s": 25.193433,
+      "first_text_s": 5.073433,
+      "gap_s": 1.232192,
+      "finish": "stop",
+      "reused_tokens": 344,
+      "drafted_tokens": 101,
+      "rounds": 28,
+      "relaxed_tokens": 7
+    }
+  ]
+}

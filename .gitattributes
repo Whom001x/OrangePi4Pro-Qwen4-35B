@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.cpp text
+*.hpp text
+*.py text
+Makefile text

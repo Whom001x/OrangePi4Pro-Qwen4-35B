@@ -1,0 +1,1408 @@
+#!/usr/bin/env python3
+"""Zero-dependency HTTP + SSE streaming server for lamq_opi on Orange Pi 4 Pro.
+
+Serves:
+  GET  /              -> Split-pane (left device/telemetry, right chat) + responsive
+                         stacked (top device, bottom chat) browser UI
+  GET  /api/device    -> Live A733 CPU freq/temp, RAM/Swap, Optane usage, engine config
+  POST /api/config    -> Restart/update engine parameters (router_mode, draft_steps,
+                         verify_top_k, cold_cache_mb, threads, max_tokens)
+  GET  /v1/models     -> OpenAI-compatible model list
+  POST /v1/chat/completions -> OpenAI-compatible streaming (SSE) & non-streaming chat
+"""
+import argparse
+import codecs
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from chat_opi import LightQwenTokenizer  # noqa: E402
+
+# The API and web presets use the same profile definitions. The configured
+# 65K context, model, storage paths and output limit are shared by both.
+PROFILES = {
+    "quality": dict(router_mode="fast", draft_steps=5, verify_top_k=8, verify_min_prob=0.0,
+                    verify_min_k=4, verify_keep_cached=True, draft_slack=0.0),
+    "turbo": dict(router_mode="fast", draft_steps=5, verify_top_k=8, verify_min_prob=0.14,
+                  verify_min_k=3, verify_keep_cached=True, draft_slack=3.5),
+}
+
+def profile_name(cfg):
+    for name, values in PROFILES.items():
+        if all(cfg.get(k, 0) == v for k,v in values.items()):
+            return name
+    return "custom"
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>lamq-opi · Orange Pi 4 Pro 35B 控制台</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel-2: #161f33;
+    --border: #243049;
+    --text: #e5e7eb;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text); font-family: var(--sans);
+  }
+  /* Default: Left Device Panel + Right Chat Pane */
+  .app {
+    display: grid;
+    grid-template-columns: 360px minmax(0, 1fr);
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+  }
+  /* Stacked mode: Top Device Panel + Bottom Chat Pane */
+  .app.stacked {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  @media (max-width: 900px) {
+    .app {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+    }
+  }
+
+  .device-pane {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .app.stacked .device-pane {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    max-height: 44vh;
+  }
+  @media (max-width: 900px) {
+    .device-pane {
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      max-height: 44vh;
+    }
+  }
+
+  .pane-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+    font-family: var(--mono);
+  }
+  .btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn:hover { border-color: var(--accent); background: #1c2842; }
+  .btn.primary {
+    background: var(--accent); color: #06101c; border-color: var(--accent); font-weight: 600;
+  }
+  .btn.primary:hover { background: #5cc8fa; }
+  .btn.danger { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+
+  .card {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  }
+  .card-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted);
+    margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .kv { background: rgba(11, 15, 23, 0.55); border: 1px solid rgba(36, 48, 73, 0.7); border-radius: 8px; padding: 7px 9px; }
+  .kv .k { font-size: 11px; color: var(--muted); }
+  .kv .v { font-family: var(--mono); font-size: 13px; font-weight: 600; margin-top: 2px; }
+  .bar { height: 6px; background: #0b0f17; border-radius: 999px; overflow: hidden; margin-top: 5px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); width: 0%; transition: width 0.25s; }
+
+  .ctrl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .ctrl label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .ctrl select, .ctrl input {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 7px; font-size: 12px; font-family: var(--mono);
+  }
+  .ctrl-actions { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
+  .status-msg { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+
+  .log-box {
+    font-family: var(--mono); font-size: 11px; line-height: 1.45; color: #cbd5e1;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px; max-height: 160px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+  }
+
+  /* Chat Pane */
+  .chat-pane {
+    display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg);
+  }
+  .chat-topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  .metrics-strip {
+    display: flex; gap: 14px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+  .metrics-strip b { color: var(--accent-2); font-weight: 600; }
+
+  .messages {
+    flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .msg { max-width: 860px; width: 100%; padding: 12px 15px; border-radius: 12px; line-height: 1.65; font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: #1d3557; border: 1px solid #2b4c7e; }
+  .msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
+  .msg.system { align-self: center; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-size: 12px; }
+  .msg-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+  .composer {
+    border-top: 1px solid var(--border); background: var(--panel); padding: 12px 16px;
+    display: flex; gap: 10px; align-items: flex-end;
+  }
+  .composer textarea {
+    flex: 1; resize: none; min-height: 44px; max-height: 150px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; font-size: 14px; font-family: var(--sans); line-height: 1.45;
+  }
+  .composer textarea:focus, .ctrl select:focus, .ctrl input:focus { outline: none; border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="app" id="appRoot">
+  <aside class="device-pane">
+    <div class="pane-header">
+      <div>
+        <div class="brand">Orange Pi 4 Pro · 35B</div>
+        <div class="status-msg" id="hostInfo">Allwinner A733 · 8C</div>
+      </div>
+      <button class="btn" id="layoutBtn" title="切换左右分栏 / 上下堆叠">布局: 左右</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>算力与温度</span><span id="tempBadge" class="badge">--°C</span></div>
+      <div class="kv-grid">
+        <div class="kv"><div class="k">A76 大核 (cpu6-7)</div><div class="v" id="a76Freq">-- MHz</div></div>
+        <div class="kv"><div class="k">A55 小核 (cpu0-5)</div><div class="v" id="a55Freq">-- MHz</div></div>
+        <div class="kv"><div class="k">CPUB / CPUL</div><div class="v" id="cpuTemps">-- / --°C</div></div>
+        <div class="kv"><div class="k">DDR / NPU</div><div class="v" id="ddrNpuTemps">-- / --°C</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>内存与傲腾存储</span><span id="swapInfo" class="status-msg">Swap --</span></div>
+      <div class="kv">
+        <div class="k">系统内存 (可用 / 总量)</div>
+        <div class="v" id="memText">-- / -- GiB</div>
+        <div class="bar"><i id="memBar"></i></div>
+      </div>
+      <div style="height:8px"></div>
+      <div class="kv">
+        <div class="k">傲腾 /mnt/optane (可用 / 总量)</div>
+        <div class="v" id="optaneText">-- / -- GiB</div>
+        <div class="bar"><i id="optaneBar"></i></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>引擎参数与重载</span><span id="engState" class="badge">READY</span></div>
+      <div class="ctrl-grid">
+        <div class="ctrl">
+          <label>Router 档位</label>
+          <select id="cfgRouter">
+            <option value="fast">fast</option>
+            <option value="balanced">balanced</option>
+            <option value="stock">stock</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>预测步数上限 (K)</label>
+          <select id="cfgK">
+            <option value="4">最多 4 步 · 自适应</option>
+            <option value="5">最多 5 步 · 自适应</option>
+            <option value="2">K=2 (B=3)</option>
+            <option value="3">K=3 (B=4)</option>
+            <option value="1">K=1 (B=2)</option>
+            <option value="0">0 (单步无 MTP)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Verify Top-K</label>
+          <select id="cfgTopK">
+            <option value="8">最多 8 位专家</option>
+            <option value="6">最多 6 位专家</option>
+            <option value="5">最多 5 位专家</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>动态剪枝 Min-Prob</label>
+          <select id="cfgMinProb">
+            <option value="0">0.00 (关闭/无损)</option>
+            <option value="0.09">0.09 (轻度动态)</option>
+            <option value="0.11">0.11 (动态)</option>
+            <option value="0.13">0.13</option>
+            <option value="0.14">0.14 (加速档)</option>
+            <option value="0.15">0.15 (更强剪枝)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>保底专家 / 缓存保真</label>
+          <select id="cfgKeepCached">
+            <option value="1">保留热缓存</option>
+            <option value="0">纯阈值裁剪</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>每个词至少启用的专家数</label>
+          <input id="cfgMinK" type="number" value="4" min="2" max="8" step="1" />
+        </div>
+        <div class="ctrl">
+          <label>预测容差（0 为严格匹配）</label>
+          <input id="cfgSlack" type="number" value="0" min="0" max="10" step="0.5" />
+        </div>
+        <div class="ctrl">
+          <label>2-Hit LRU (MB)</label>
+          <input type="number" id="cfgLru" min="64" max="768" step="32" value="384" />
+        </div>
+        <div class="ctrl">
+          <label for="cfgAccel">计算分工</label>
+          <select id="cfgAccel" title="切换设备会重新加载引擎，下一条消息会重新处理历史对话">
+            <option value="cpu">CPU</option>
+            <option value="npu">CPU + NPU</option>
+            <option value="fusion">三芯协同 · 预测层</option>
+            <option value="pipeline">三芯协同 · 主模型</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>计算线程数</label>
+          <select id="cfgThreads">
+            <option value="7">7 (独占 cpu0 给 I/O⭐)</option>
+            <option value="8">8 (2×A76 + 6×A55)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>单次最大生成 Tokens</label>
+          <input type="number" id="cfgMaxTok" min="16" max="6144" step="64" value="6144" />
+        </div>
+      </div>
+      <div class="ctrl-actions">
+        <button class="btn primary" id="applyCfgBtn">应用参数</button>
+        <button class="btn" id="presetSpeed" title="自适应预测，保留至少 3 个专家，允许近似匹配">加速（近似）</button>
+        <button class="btn" id="presetLossless" title="自适应预测，8 个专家，全词表严格匹配">全量（严格）</button>
+        <button class="btn" id="presetDynTurbo" title="K=3, topk=8, min_prob=0.11, keep_cached=1, threads=7">动态极速</button>
+        <button class="btn" id="presetTurbo" title="K=3, topk=6, min_prob=0, threads=7">Top-6极速</button>
+      </div>
+      <div style="margin-top:6px" class="status-msg" id="cfgStatus">常驻守护: 就绪</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>引擎诊断日志</span><button class="btn" id="clearLogBtn" style="padding:2px 7px;font-size:11px">清空</button></div>
+      <div class="log-box" id="logBox">等待请求...</div>
+    </div>
+  </aside>
+
+  <main class="chat-pane">
+    <div class="chat-topbar">
+      <div class="metrics-strip">
+        <span>TTFT: <b id="mTtft">-- ms</b></span>
+        <span>KV复用: <b id="mReuse">--</b></span>
+        <span>上下文: <b id="mCtx">0/65536</b></span>
+        <span>KV池: <b id="mKvPool">--</b></span>
+        <span title="从首段可见文字到结束，扣除首段和结束符">输出速度 <b id="mDecode">-- tok/s</b></span>
+        <span>接受率: <b id="mAccept">--%</b></span>
+        <span>Peak RSS: <b id="mRss">-- MiB</b></span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn danger" id="stopBtn" disabled>停止</button>
+        <button class="btn" id="clearChatBtn">清空对话</button>
+      </div>
+    </div>
+
+    <div class="messages" id="messages">
+      <div class="msg system">已连接香橙派 4 Pro · Qwen4-35B-A3B 推理服务。加速档可能降低准确度，重要计算和代码可切换到全量档。</div>
+    </div>
+
+    <div class="composer">
+      <textarea id="promptInput" rows="2" placeholder="输入问题（Enter 发送，Shift+Enter 换行）..."></textarea>
+      <button class="btn primary" id="sendBtn" style="height:44px;padding:0 18px">发送</button>
+    </div>
+  </main>
+</div>
+
+<script>
+const appRoot = document.getElementById("appRoot");
+const layoutBtn = document.getElementById("layoutBtn");
+let isStacked = false;
+layoutBtn.onclick = () => {
+  isStacked = !isStacked;
+  appRoot.classList.toggle("stacked", isStacked);
+  layoutBtn.textContent = isStacked ? "布局: 上下" : "布局: 左右";
+};
+
+const messagesEl = document.getElementById("messages");
+const promptInput = document.getElementById("promptInput");
+const sendBtn = document.getElementById("sendBtn");
+const stopBtn = document.getElementById("stopBtn");
+const logBox = document.getElementById("logBox");
+
+let history = [];
+let abortCtrl = null;
+let cfgInitialized = false;
+
+function appendLog(txt) {
+  if (!txt) return;
+  logBox.textContent += (logBox.textContent === "等待请求..." ? "" : "\n") + txt;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+document.getElementById("clearLogBtn").onclick = () => { logBox.textContent = ""; };
+document.getElementById("clearChatBtn").onclick = async () => {
+  history = [];
+  messagesEl.innerHTML = '<div class="msg system">已清空对话，保留专家缓存。</div>';
+  try { await fetch("/api/reset", { method: "POST" }); } catch (_) {}
+  pollDevice();
+};
+
+async function pollDevice() {
+  try {
+    const r = await fetch("/api/device", { cache: "no-store" });
+    const d = await r.json();
+    document.getElementById("hostInfo").textContent = `${d.hostname || "orangepi"} · A733`;
+    document.getElementById("a76Freq").textContent = d.a76_mhz ? `${d.a76_mhz} MHz` : "--";
+    document.getElementById("a55Freq").textContent = d.a55_mhz ? `${d.a55_mhz} MHz` : "--";
+    const cpub = d.temps?.cpub ?? "--";
+    const cpul = d.temps?.cpul ?? "--";
+    const ddr  = d.temps?.ddr ?? "--";
+    const npu  = d.temps?.npu ?? "--";
+    document.getElementById("tempBadge").textContent = `${cpub}°C`;
+    document.getElementById("cpuTemps").textContent = `${cpub} / ${cpul}°C`;
+    document.getElementById("ddrNpuTemps").textContent = `${ddr} / ${npu}°C`;
+
+    if (d.mem) {
+      const pct = Math.min(100, Math.max(0, (1 - d.mem.avail_gib / Math.max(0.1, d.mem.total_gib)) * 100));
+      document.getElementById("memText").textContent = `${d.mem.avail_gib.toFixed(2)} / ${d.mem.total_gib.toFixed(1)} GiB`;
+      document.getElementById("memBar").style.width = pct.toFixed(1) + "%";
+      document.getElementById("swapInfo").textContent = `Swap ${d.mem.swap_used_mib.toFixed(0)} MiB`;
+    }
+    if (d.optane) {
+      const opct = Math.min(100, Math.max(0, (1 - d.optane.avail_gib / Math.max(0.1, d.optane.total_gib)) * 100));
+      document.getElementById("optaneText").textContent = `${d.optane.avail_gib.toFixed(1)} / ${d.optane.total_gib.toFixed(0)} GiB`;
+      document.getElementById("optaneBar").style.width = opct.toFixed(1) + "%";
+    }
+    if (d.engine) {
+      const e = d.engine;
+      document.getElementById("engState").textContent = d.busy ? "BUSY" : "DAEMON";
+      const mpStr = (e.verify_min_prob && e.verify_min_prob > 0) ? ` mp=${Number(e.verify_min_prob).toFixed(2)}` : "";
+      const maxSeq = e.max_seq ?? 65536;
+      const kvTot = (e.kv_hits ?? 0) + (e.kv_misses ?? 0);
+      const kvHitStr = kvTot > 0 ? `${((e.kv_hits / kvTot) * 100).toFixed(1)}%` : "100%";
+      const kvMode = e.kv_swap ? "Optane" : "RAM";
+      document.getElementById("mCtx").textContent = `${e.cached_tokens ?? 0}/${maxSeq}`;
+      document.getElementById("mKvPool").textContent = `${e.kv_used ?? 0}/${e.kv_slots ?? 0} (${kvHitStr}·${kvMode})`;
+      const pace = e.profile === "turbo" ? "加速 · 近似" : e.profile === "quality" ? "全量 · 严格" : e.draft_slack > 0 ? "自定义 · 近似" : "自定义";
+      const active = ({pipeline:"CPU + GPU + NPU · 主模型",gpu:"CPU + GPU",fusion:"CPU + GPU + NPU · 预测层",npu:"CPU + NPU",cpu:"CPU"})[e.accelerator] || "CPU";
+      const warning = e.accel_fallback ? " · 已回退" : "";
+      document.getElementById("cfgStatus").textContent = `${active}${warning} · ${pace} · K=${e.draft_steps} topk=${e.verify_top_k}${mpStr} ${e.router_mode} LRU=${e.cold_cache_mb}M · KV=${e.cached_tokens ?? 0}/${maxSeq}`;
+      if (!cfgInitialized) {
+        document.getElementById("cfgAccel").value = e.requested_accelerator || e.accelerator || "cpu";
+        for (const opt of document.getElementById("cfgAccel").options) opt.disabled = !!e.accel_options && !e.accel_options.includes(opt.value);
+        document.getElementById("cfgMinK").value = e.verify_min_k;
+        document.getElementById("cfgSlack").value = e.draft_slack;
+        document.getElementById("cfgRouter").value = e.router_mode;
+        document.getElementById("cfgK").value = String(e.draft_steps);
+        document.getElementById("cfgTopK").value = String(e.verify_top_k);
+        document.getElementById("cfgMinProb").value = (e.verify_min_prob && e.verify_min_prob > 0) ? String(Number(e.verify_min_prob)) : "0";
+        document.getElementById("cfgKeepCached").value = String(e.verify_keep_cached ? 1 : 0);
+        document.getElementById("cfgLru").value = String(e.cold_cache_mb);
+        document.getElementById("cfgThreads").value = String(e.threads);
+        document.getElementById("cfgMaxTok").value = String(e.max_tokens);
+        cfgInitialized = true;
+      }
+    }
+  } catch (_) {}
+}
+pollDevice();
+setInterval(pollDevice, 2000);
+
+async function applyConfig(payload) {
+  document.getElementById("cfgStatus").textContent = "应用配置中...";
+  const r = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const res = await r.json();
+  if (res.ok) cfgInitialized = false;
+  const mpTag = (res.ok && res.engine.verify_min_prob > 0) ? ` mp=${Number(res.engine.verify_min_prob).toFixed(2)}` : "";
+  document.getElementById("cfgStatus").textContent = res.ok
+    ? `已生效(${res.restarted ? "重启" : "热更新"}): K=${res.engine.draft_steps} topk=${res.engine.verify_top_k}${mpTag} ${res.engine.router_mode}`
+    : `失败: ${res.error || "未知错误"}`;
+  pollDevice();
+}
+
+document.getElementById("applyCfgBtn").onclick = () => applyConfig({
+  accelerator: document.getElementById("cfgAccel").value,
+  router_mode: document.getElementById("cfgRouter").value,
+  draft_steps: parseInt(document.getElementById("cfgK").value, 10),
+  verify_top_k: parseInt(document.getElementById("cfgTopK").value, 10),
+  verify_min_prob: parseFloat(document.getElementById("cfgMinProb").value) || 0.0,
+  verify_min_k: Number(document.getElementById("cfgMinK").value),
+  draft_slack: Number(document.getElementById("cfgSlack").value),
+  verify_keep_cached: parseInt(document.getElementById("cfgKeepCached").value, 10) !== 0,
+  cold_cache_mb: parseInt(document.getElementById("cfgLru").value, 10),
+  threads: parseInt(document.getElementById("cfgThreads").value, 10),
+  max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10),
+});
+document.getElementById("presetSpeed").onclick = () => applyConfig({profile: "turbo"});
+document.getElementById("presetLossless").onclick = () => applyConfig({profile: "quality"});
+document.getElementById("presetDynTurbo").onclick = () => {
+  document.getElementById("cfgRouter").value = "fast";
+  document.getElementById("cfgMinK").value = "4";
+  document.getElementById("cfgSlack").value = "0";
+  document.getElementById("cfgK").value = "3";
+  document.getElementById("cfgTopK").value = "8";
+  document.getElementById("cfgMinProb").value = "0.11";
+  document.getElementById("cfgKeepCached").value = "1";
+  document.getElementById("cfgThreads").value = "7";
+  document.getElementById("applyCfgBtn").click();
+};
+document.getElementById("presetTurbo").onclick = () => {
+  document.getElementById("cfgRouter").value = "fast";
+  document.getElementById("cfgMinK").value = "4";
+  document.getElementById("cfgSlack").value = "0";
+  document.getElementById("cfgK").value = "3";
+  document.getElementById("cfgTopK").value = "6";
+  document.getElementById("cfgMinProb").value = "0";
+  document.getElementById("cfgKeepCached").value = "1";
+  document.getElementById("cfgThreads").value = "7";
+  document.getElementById("applyCfgBtn").click();
+};
+
+function addBubble(role, text) {
+  const div = document.createElement("div");
+  div.className = `msg ${role}`;
+  div.textContent = text;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return div;
+}
+
+async function sendChat() {
+  const q = promptInput.value.trim();
+  if (!q || sendBtn.disabled) return;
+  promptInput.value = "";
+  addBubble("user", q);
+  history.push({ role: "user", content: q });
+
+  const botDiv = addBubble("assistant", "");
+  const metaEl = document.createElement("div");
+  metaEl.className = "msg-meta";
+  metaEl.textContent = "Prefill / 起草中...";
+  botDiv.appendChild(metaEl);
+  const textNode = document.createTextNode("");
+  botDiv.insertBefore(textNode, metaEl);
+
+  sendBtn.disabled = true;
+  stopBtn.disabled = false;
+  abortCtrl = new AbortController();
+
+  let fullText = "";
+  try {
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: abortCtrl.signal,
+      body: JSON.stringify({
+        model: "qwen4-35b-a3b-lamq",
+        messages: history,
+        stream: true,
+        max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10) || 6144,
+      }),
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for (const pkt of parts) {
+        for (const line of pkt.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const payload = line.slice(6).trim();
+          if (payload === "[DONE]") continue;
+          const obj = JSON.parse(payload);
+          if (obj.error) throw new Error(obj.error.message || obj.error);
+          const delta = obj.choices?.[0]?.delta?.content;
+          if (delta) {
+            fullText += delta;
+            textNode.nodeValue = fullText;
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          }
+          if (obj.lamq_stats) {
+            const s = obj.lamq_stats;
+            if (s.prefill_ms != null) document.getElementById("mTtft").textContent = `${s.prefill_ms.toFixed(0)} ms`;
+            if (s.reused_tokens != null && s.delta_tokens != null) {
+              document.getElementById("mReuse").textContent = `${s.reused_tokens} 复用 / +${s.delta_tokens}`;
+            }
+            if (s.decode_tok_s != null) {
+              const speed = s.visible_decode_tok_s == null ? "--" : s.visible_decode_tok_s.toFixed(2);
+              const ttft = (s.first_text_ms ?? s.prefill_ms ?? 0).toFixed(0);
+              document.getElementById("mTtft").textContent = ttft + " ms";
+              document.getElementById("mDecode").textContent = speed + " tok/s";
+              metaEl.textContent = `首字 ${ttft}ms (复用 ${s.reused_tokens ?? 0} + ${s.delta_tokens ?? 0}) · ${speed} tok/s · 最长间隔 ${Math.round(s.max_text_gap_ms ?? 0)}ms · 接受率 ${s.accept_pct ?? "--"}%${s.draft_slack > 0 ? " · 近似 " + s.relaxed_tokens + " 个" : ""} · RSS ${s.peak_rss_mib ?? "--"} MiB`;
+              if (s.gpu_calls || s.npu_calls) metaEl.textContent += ` · GPU ${s.gpu_calls} 次 · NPU ${s.npu_calls} 次`;
+              if (s.fc_fallback) metaEl.textContent += ` · CPU 回退 ${s.fc_fallback} 次`;
+            } else if (s.prefill_ms != null) {
+              metaEl.textContent = `TTFT ${s.prefill_ms.toFixed(0)}ms (KV复用 ${s.reused_tokens ?? 0} / 增量 ${s.delta_tokens ?? 0}) · 生成中...`;
+            }
+            if (s.accept_pct != null) document.getElementById("mAccept").textContent = `${s.accept_pct}%`;
+            if (s.peak_rss_mib != null) document.getElementById("mRss").textContent = `${s.peak_rss_mib} MiB`;
+            if (obj.choices?.[0]?.finish_reason === "length") metaEl.textContent += " · 达到长度上限";
+            if (s.cancelled) metaEl.textContent += " · 已停止";
+            if (s.log_line) appendLog(s.log_line);
+          }
+        }
+      }
+    }
+    if (fullText) history.push({ role: "assistant", content: fullText });
+  } catch (err) {
+    if (err.name !== "AbortError") {
+      metaEl.textContent = `错误: ${err.message}`;
+    } else {
+      metaEl.textContent = "已手动停止";
+    }
+  } finally {
+    sendBtn.disabled = false;
+    stopBtn.disabled = true;
+    abortCtrl = null;
+  }
+}
+
+sendBtn.onclick = sendChat;
+stopBtn.onclick = () => {
+  fetch("/api/stop", { method: "POST" }).catch(() => {});
+  if (abortCtrl) abortCtrl.abort();
+};
+promptInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendChat();
+  }
+});
+</script>
+</body>
+</html>
+"""
+
+
+def read_device_telemetry(eng_cfg: dict, busy: bool) -> dict:
+    info = {
+        "hostname": os.uname().nodename if hasattr(os, "uname") else "orangepi",
+        "busy": busy,
+        "engine": eng_cfg,
+        "a76_mhz": None,
+        "a55_mhz": None,
+        "temps": {},
+        "mem": None,
+        "optane": None,
+    }
+    try:
+        with open("/sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq") as f:
+            info["a76_mhz"] = int(f.read().strip()) // 1000
+    except Exception:
+        pass
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as f:
+            info["a55_mhz"] = int(f.read().strip()) // 1000
+    except Exception:
+        pass
+
+    temps = {}
+    for tz in glob.glob("/sys/class/thermal/thermal_zone*"):
+        try:
+            tname = open(os.path.join(tz, "type")).read().strip().lower()
+            raw = int(open(os.path.join(tz, "temp")).read().strip())
+            c = round(raw / 1000.0, 1)
+            if "cpub" in tname:
+                temps["cpub"] = c
+            elif "cpul" in tname:
+                temps["cpul"] = c
+            elif "ddr" in tname:
+                temps["ddr"] = c
+            elif "npu" in tname:
+                temps["npu"] = c
+        except Exception:
+            pass
+    info["temps"] = temps
+
+    try:
+        kv = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) == 2:
+                    kv[parts[0].strip()] = int(parts[1].strip().split()[0])
+        tot_gib = kv.get("MemTotal", 0) / (1024 * 1024)
+        avail_gib = kv.get("MemAvailable", 0) / (1024 * 1024)
+        swap_tot = kv.get("SwapTotal", 0)
+        swap_free = kv.get("SwapFree", 0)
+        swap_used_mib = max(0.0, (swap_tot - swap_free) / 1024.0)
+        info["mem"] = {
+            "total_gib": round(tot_gib, 2),
+            "avail_gib": round(avail_gib, 2),
+            "swap_used_mib": round(swap_used_mib, 1),
+        }
+    except Exception:
+        pass
+
+    try:
+        st = os.statvfs("/mnt/optane")
+        tot_gib = (st.f_blocks * st.f_frsize) / (1024 ** 3)
+        avail_gib = (st.f_bavail * st.f_frsize) / (1024 ** 3)
+        info["optane"] = {"total_gib": round(tot_gib, 1), "avail_gib": round(avail_gib, 1)}
+    except Exception:
+        pass
+
+    return info
+
+
+def _parse_kv_line(line: str) -> dict:
+    out = {}
+    for tok in line.split()[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+ACCEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build", "accel")
+LANES_DIR = os.path.join(os.path.dirname(ACCEL_DIR), "lanes")
+
+def active_path(kv):
+    mask = int(kv.get("plan", 0))
+    mtp = int(kv.get("accel", 0))
+    if mask & 1:
+        return "pipeline" if mask & 2 or mtp & 2 else "gpu"
+    return "fusion" if mtp == 3 else "npu" if mask & 2 or mtp & 2 else "cpu"
+
+def acceleration_options():
+    options = ["cpu"]
+    if all(os.path.isfile(os.path.join(ACCEL_DIR, key)) for key in ("libmtp_fusion.so", "hidden2048.nb")) and os.access("/dev/vipcore", os.R_OK | os.W_OK):
+        options.append("npu")
+        if os.access("/dev/dri/renderD128", os.R_OK | os.W_OK):
+            options.append("fusion")
+            if all(os.path.isfile(os.path.join(LANES_DIR, f)) for f in ("lanes.so", "sharednets/manifest")):
+                options.append("pipeline")
+    return options
+
+def startup_accel():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup_accel.txt"), encoding="utf8") as f:
+            name = f.read().strip()
+        return name if name in ("cpu", "npu", "fusion", "pipeline") else "cpu"
+    except OSError:
+        return "cpu"
+
+class LamqRuntime:
+    def __init__(self, cfg: dict):
+        self.cfg = dict(cfg)
+        self.lock = threading.Lock()
+        self.busy = False
+        self.tok = LightQwenTokenizer(self.cfg["model_dir"])
+        self.eos_id = self.tok.special.get("<|im_end|>", 248046)
+        self.stop_ids = {self.eos_id, self.tok.special.get("<|endoftext|>", 248044)}
+        self.proc = None
+        self.cached_tokens = 0
+        self.kv_stats = {"used": 0, "slots": 0, "hits": 0, "misses": 0, "written": 0, "swap": False}
+        self.stderr_tail = []
+        self.assistant_tok_cache = {}
+        self._start_daemon()
+
+    def _build_daemon_cmd(self) -> list:
+        c = self.cfg
+        cmd = [
+            c["bin_path"],
+            "--daemon",
+            "--model", c["model_dir"],
+            "--router-mode", c["router_mode"],
+            "--threads", str(c["threads"]),
+            "--max-seq", str(c.get("max_seq", 65536)),
+            "--cold-cache-mb", str(c["cold_cache_mb"]),
+            "--kv-cache-mb", str(c.get("kv_cache_mb", 96)),
+            "--kv-swap-path", str(c.get("kv_swap_path", "/mnt/optane/lamq_kv_swap.bin")),
+            "--ple-ram-mb", "16",
+            "--sdot", "1",
+            "--prefill-batch", str(c.get("prefill_batch", 16)),
+            "--draft-slack", str(c.get("draft_slack", 0)),
+            "--verify-top-k", str(c["verify_top_k"]),
+            "--verify-min-prob", f"{float(c.get('verify_min_prob', 0.0)):.3f}",
+            "--verify-min-k", str(int(c.get("verify_min_k", 4))),
+            "--verify-keep-cached", "1" if c.get("verify_keep_cached", True) else "0",
+            "--max-tokens", str(c["max_tokens"]),
+        ]
+        if c.get("mtp_dir"):
+            cmd += ["--mtp-dir", c["mtp_dir"], "--draft-steps", str(c["draft_steps"]), "--mtp-max-bucket", "10"]
+        return cmd
+
+    def _stop_daemon(self):
+        p = self.proc
+        self.proc = None
+        if p is None:
+            return
+        try:
+            if p.poll() is None:
+                p.stdin.write("QUIT\n")
+                p.stdin.flush()
+                p.wait(timeout=6)
+        except Exception:
+            try:
+                p.kill()
+                p.wait(timeout=2)
+            except Exception:
+                pass
+        self.cached_tokens = 0
+
+    def _start_daemon(self):
+        self._stop_daemon()
+        cmd = self._build_daemon_cmd()
+        env = dict(os.environ)
+        for key in ("LAMQ_MTP_PLUGIN","LAMQ_MTP_NET","LAMQ_GR","LAMQ_NR","LAMQ_Z_DIR","LAMQ_PLAN","LAMQ_PLAN_MASK","LAMQ_PLAN_AUDIT","LAMQ_WIDE","LAMQ_ELASTIC","LAMQ_DRAFT_BLOCKS","LAMQ_TRUNK","LAMQ_PACK_MB","LAMQ_HISTORY","LAMQ_SHARE_FROM","LAMQ_ASYNC_GATE"):
+            env.pop(key, None)
+        quad = os.path.join(LANES_DIR, "quad")
+        if os.path.isdir(quad):
+            env["LAMQ_QUAD"] = quad
+        target = self.cfg.get("accelerator", "cpu")
+        available = acceleration_options()
+        if target == "pipeline" and target in available:
+            # The strict profile only uses the NPU in proposal generation.
+            # Both modes use GPU forecasts exclusively for speculative reads.
+            strict = not (self.cfg.get("draft_slack", 0) > 0)
+            env.update(LAMQ_PLAN=LANES_DIR, LAMQ_PLAN_MASK="1" if strict else "3",
+                       LAMQ_WIDE="1" if not strict else "0", LAMQ_PACK_MB="64",
+                       LAMQ_DRAFT_BLOCKS="160" if strict else "184", LAMQ_ELASTIC="1",
+                       LAMQ_HISTORY="7" if strict else "15", LAMQ_SHARE_FROM="16" if strict else "3",
+                       LAMQ_ASYNC_GATE="0" if strict else "1")
+            # Only the validated turbo pipeline defaults to unified dispatch.
+            # Explicit service-level overrides remain available for A/B checks.
+            if not strict:
+                env.setdefault("LAMQ_UNIFIED", "1")
+            target = "npu" if strict else "cpu"
+        if target in ("npu", "fusion") and target in available and self.cfg.get("mtp_dir"):
+            env.update(LAMQ_MTP_PLUGIN=os.path.join(ACCEL_DIR, "libmtp_fusion.so"),
+                       LAMQ_MTP_NET=os.path.join(ACCEL_DIR, "hidden2048.nb"),
+                       LAMQ_GR="128" if target == "fusion" else "0", LAMQ_NR="2048")
+        p = subprocess.Popen(
+            cmd, env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        def drain_err(proc_ref):
+            for l in proc_ref.stderr:
+                s = l.rstrip("\r\n")
+                self.stderr_tail.append(s)
+                if len(self.stderr_tail) > 80:
+                    self.stderr_tail = self.stderr_tail[-80:]
+
+        threading.Thread(target=drain_err, args=(p,), daemon=True).start()
+        ready = p.stdout.readline()
+        if not ready or not ready.startswith("READY"):
+            p.kill()
+            raise RuntimeError(f"lamq_opi --daemon failed to start: {ready!r} stderr={self.stderr_tail[-5:]}")
+        self.proc = p
+        self.cached_tokens = 0
+        rkv = _parse_kv_line(ready.strip())
+        self.active_accel = active_path(rkv)
+        self.last_hw = {"gpu_calls": 0, "npu_calls": 0, "fc_fallback": 0}
+        self.kv_stats = {
+            "used": 0,
+            "slots": int(rkv.get("kv_slots", 0)),
+            "hits": 0,
+            "misses": 0,
+            "written": 0,
+            "swap": (rkv.get("kv_swap", "0") == "1"),
+        }
+        print(f"[lamq-web] Daemon up: {ready.strip()}", flush=True)
+
+    def ensure_daemon(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self._start_daemon()
+
+    def get_public_cfg(self) -> dict:
+        return {
+            "router_mode": self.cfg["router_mode"],
+            "profile": profile_name(self.cfg),
+            "accelerator": self.active_accel,
+            "requested_accelerator": self.cfg.get("accelerator", "cpu"),
+            "accel_fallback": self.cfg.get("accelerator","cpu") != self.active_accel,
+            "accel_options": acceleration_options(),
+            "last_accel": dict(self.last_hw),
+            "draft_slack": self.cfg.get("draft_slack", 0.0),
+            "draft_steps": self.cfg["draft_steps"],
+            "prefill_batch": self.cfg.get("prefill_batch", 16),
+            "verify_top_k": self.cfg["verify_top_k"],
+            "verify_min_prob": round(float(self.cfg.get("verify_min_prob", 0.0)), 3),
+            "verify_min_k": int(self.cfg.get("verify_min_k", 4)),
+            "verify_keep_cached": bool(self.cfg.get("verify_keep_cached", True)),
+            "cold_cache_mb": self.cfg["cold_cache_mb"],
+            "kv_cache_mb": self.cfg.get("kv_cache_mb", 96),
+            "max_seq": self.cfg.get("max_seq", 65536),
+            "threads": self.cfg["threads"],
+            "max_tokens": self.cfg["max_tokens"],
+            "mtp_enabled": bool(self.cfg.get("mtp_dir")),
+            "cached_tokens": self.cached_tokens,
+            "kv_used": self.kv_stats["used"],
+            "kv_slots": self.kv_stats["slots"],
+            "kv_hits": self.kv_stats["hits"],
+            "kv_misses": self.kv_stats["misses"],
+            "kv_written": self.kv_stats["written"],
+            "kv_swap": self.kv_stats["swap"],
+        }
+
+    def cancel_current(self):
+        p = self.proc
+        if p is not None and p.poll() is None:
+            try:
+                os.kill(p.pid, signal.SIGUSR1)
+            except Exception:
+                pass
+
+    def reset_context(self):
+        with self.lock:
+            self.ensure_daemon()
+            self.proc.stdin.write("RESET\n")
+            self.proc.stdin.flush()
+            self.proc.stdout.readline()
+            self.cached_tokens = 0
+            self.kv_stats["used"] = 0
+            self.assistant_tok_cache.clear()
+
+    def update_cfg(self, patch: dict) -> tuple:
+        with self.lock:
+            need_restart = False
+            if "accelerator" in patch and (self.cfg.get("accelerator") != patch["accelerator"] or self.active_accel != patch["accelerator"]):
+                self.cfg["accelerator"] = patch["accelerator"]
+                need_restart = True
+            if "profile" in patch:
+                patch = {**PROFILES[patch["profile"]], **patch}
+            if "draft_slack" in patch:
+                new_slack = max(0.0, min(10.0, float(patch["draft_slack"])))
+                if self.cfg["accelerator"] == "pipeline" and (new_slack > 0) != (self.cfg.get("draft_slack",0) > 0):
+                    need_restart = True
+                self.cfg["draft_slack"] = new_slack
+            if "router_mode" in patch and patch["router_mode"] in ("fast", "balanced", "stock"):
+                self.cfg["router_mode"] = patch["router_mode"]
+            if "draft_steps" in patch:
+                self.cfg["draft_steps"] = max(0, min(5, int(patch["draft_steps"])))
+            if "verify_top_k" in patch and int(patch["verify_top_k"]) in (5, 6, 8):
+                self.cfg["verify_top_k"] = int(patch["verify_top_k"])
+            if "verify_min_prob" in patch:
+                v = float(patch["verify_min_prob"])
+                self.cfg["verify_min_prob"] = max(0.0, min(0.15, v))
+            if "verify_min_k" in patch:
+                self.cfg["verify_min_k"] = max(2, min(8, int(patch["verify_min_k"])))
+            if "verify_keep_cached" in patch:
+                self.cfg["verify_keep_cached"] = bool(patch["verify_keep_cached"])
+            if "cold_cache_mb" in patch:
+                v = max(64, min(768, int(patch["cold_cache_mb"])))
+                if v != self.cfg["cold_cache_mb"]:
+                    self.cfg["cold_cache_mb"] = v
+                    need_restart = True
+            if "threads" in patch and int(patch["threads"]) in (4, 6, 7, 8):
+                v = int(patch["threads"])
+                if v != self.cfg["threads"]:
+                    self.cfg["threads"] = v
+                    need_restart = True
+            if "max_tokens" in patch:
+                self.cfg["max_tokens"] = max(1, min(6144, int(patch["max_tokens"])))
+
+            if need_restart or self.proc is None or self.proc.poll() is not None:
+                self._start_daemon()
+                return self.get_public_cfg(), True
+
+            cmd = (
+                f"CONFIG router_mode={self.cfg['router_mode']} "
+                f"draft_steps={self.cfg['draft_steps']} "
+                f"draft_slack={self.cfg.get('draft_slack', 0.0)} "
+                f"verify_top_k={self.cfg['verify_top_k']} "
+                f"verify_min_prob={float(self.cfg.get('verify_min_prob', 0.0)):.3f} "
+                f"verify_min_k={int(self.cfg.get('verify_min_k', 4))} "
+                f"verify_keep_cached={1 if self.cfg.get('verify_keep_cached', True) else 0}\n"
+            )
+            self.proc.stdin.write(cmd)
+            self.proc.stdin.flush()
+            resp = self.proc.stdout.readline().strip()
+            kv = _parse_kv_line(resp)
+            if not resp.startswith("OK CONFIG"):
+                raise RuntimeError("daemon rejected configuration")
+            if "cached" in kv:
+                self.cached_tokens = int(kv["cached"])
+                if not self.cached_tokens:
+                    self.kv_stats["used"] = 0
+            return self.get_public_cfg(), False
+
+    def token_to_bytes(self, tid: int) -> bytes:
+        s = self.tok.decoder.get(tid, "")
+        if s in self.tok.special:
+            return s.encode("utf-8")
+        return bytes(self.tok.u2b[c] for c in s if c in self.tok.u2b)
+
+    def build_prompt_ids(self, messages: list) -> list:
+        # Text-only Qwen4 chat_template.jinja with reasoning_effort="off".
+        # Feed user content as ordinary text. Only delimiters can become
+        # control tokens. Preserve generated ids on the normal reuse path.
+        tok = self.tok
+        start = tok.special["<|im_start|>"]
+        end = tok.special["<|im_end|>"]
+        nl = tok.encode_text("\n")
+        assistant = [start] + tok.encode_text("assistant\n") + [tok.special["<think>"],tok.special["</think>"]]
+        ids = [start] + tok.encode_text("system\nReasoning effort is set to off.") + [end] + nl
+        for m in messages:
+            role = m.get("role", "user")
+            if role == "developer": role = "system"
+            content = m.get("content") or ""
+            if isinstance(content,list):
+                content = "".join(x if isinstance(x,str) else (x.get("text","") or "") for x in content)
+            elif not isinstance(content,str):
+                content = json.dumps(content,ensure_ascii=False)
+            if role == "assistant":
+                ids.extend(assistant)
+                cached = self.assistant_tok_cache.get(content)
+                ids.extend(cached if cached is not None else tok.encode_text(content.strip()))
+            else:
+                ids.append(start)
+                ids.extend(tok.encode_text(role+"\n"+content+("\n" if role=="tool" else "")))
+            ids.append(end)
+            ids.extend(nl)
+        ids.extend(assistant)
+        return ids
+
+
+def make_handler(rt: LamqRuntime):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _send_json(self, code: int, obj: dict):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.end_headers()
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                body = HTML_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/api/device":
+                self._send_json(200, read_device_telemetry(rt.get_public_cfg(), rt.busy))
+            elif path == "/v1/models":
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{"id": "qwen4-35b-a3b-lamq", "object": "model", "owned_by": "lamq-opi"}],
+                })
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as e:
+                self._send_json(400, {"error": f"invalid json: {e}"})
+                return
+
+            if path == "/api/stop":
+                rt.cancel_current()
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/api/reset":
+                if rt.busy:
+                    rt.cancel_current()
+                rt.reset_context()
+                self._send_json(200, {"ok": True, "engine": rt.get_public_cfg()})
+                return
+
+            if path == "/api/config":
+                if "accelerator" in data and data["accelerator"] not in acceleration_options():
+                    self._send_json(400, {"ok":False,"error":"计算设备未就绪"})
+                    return
+                if "profile" in data and data["profile"] not in ("quality", "turbo"):
+                    self._send_json(400, {"ok": False, "error": "unknown speed profile"})
+                    return
+                pub, restarted = rt.update_cfg(data)
+                self._send_json(200, {"ok": True, "restarted": restarted, "engine": pub})
+                return
+
+            if path != "/v1/chat/completions":
+                self._send_json(404, {"error": "not found"})
+                return
+
+            if not rt.lock.acquire(blocking=False):
+                self._send_json(429, {"error": "engine is currently busy with another request"})
+                return
+
+            rt.busy = True
+            try:
+                stream = bool(data.get("stream", True))
+                if not isinstance(data.get("messages"),list) or not data["messages"]:
+                    raise ValueError("messages must be a nonempty list")
+                if not all(isinstance(m,dict) and isinstance(m.get("role"),str) for m in data["messages"]):
+                    raise ValueError("invalid message")
+                max_tok = int(data.get("max_tokens", rt.cfg["max_tokens"]))
+                max_tok = max(1, min(6144, max_tok))
+                messages = list(data.get("messages", []))
+                prompt_ids = rt.build_prompt_ids(messages)
+                max_seq = int(rt.cfg.get("max_seq", 65536))
+                # Auto sliding-window trim if approaching max_seq (preserves system prompt if present)
+                while len(prompt_ids) + max_tok + 16 >= max_seq and len(messages) > 1:
+                    drop_idx = 1 if (messages[0].get("role") == "system" and len(messages) > 2) else 0
+                    messages.pop(drop_idx)
+                    prompt_ids = rt.build_prompt_ids(messages)
+                if len(prompt_ids)+16 >= max_seq:
+                    raise ValueError("prompt exceeds context size")
+                max_tok=min(max_tok, max_seq-len(prompt_ids)-16)
+            except Exception as e:
+                rt.busy=False
+                rt.lock.release()
+                self._send_json(400, {"error": str(e)})
+                return
+            req_id = f"chatcmpl-{int(time.time() * 1000)}"
+            created = int(time.time())
+
+            def write_sse(chunk_obj):
+                out = f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(out)
+                self.wfile.flush()
+
+            stream_started = False
+            client_disconnected = False
+            try:
+                rt.ensure_daemon()
+                p = rt.proc
+                request_start = time.perf_counter()
+                first_text_at = last_text_at = None
+                first_chunk_tokens = 0
+                max_gap = 0.0
+                ids_csv = ",".join(map(str, prompt_ids))
+                p.stdin.write(f"GEN {max_tok} {ids_csv}\n")
+                p.stdin.flush()
+
+                stats = {"profile": profile_name(rt.cfg), "draft_slack": rt.cfg.get("draft_slack", 0)}
+                collected = []
+                collected_ids = []
+                utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
+                saw_eos = False
+                if stream:
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    stream_started = True
+                    write_sse({
+                        "id": req_id, "object": "chat.completion.chunk", "created": created,
+                        "model": "qwen4-35b-a3b-lamq",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                    })
+
+                while True:
+                    line = p.stdout.readline()
+                    if not line:
+                        # Daemon crashed unexpectedly; respawn on next request
+                        rt.proc = None
+                        rt.cached_tokens = 0
+                        raise RuntimeError("inference daemon exited before DONE")
+                    s = line.strip()
+                    if s.startswith("ERR"):
+                        raise RuntimeError(s)
+                    if s.startswith("PREFILL "):
+                        kv = _parse_kv_line(s)
+                        stats["reused_tokens"] = int(kv.get("reused", 0))
+                        stats["delta_tokens"] = int(kv.get("delta", 0))
+                        stats["prefill_ms"] = float(kv.get("ms", 0.0))
+                        stats["prefill_tok_s"] = float(kv.get("tok_s", 0.0))
+                        stats["peak_rss_mib"] = float(kv.get("rss", 0.0))
+                        if stream and not client_disconnected:
+                            try:
+                                write_sse({
+                                    "id": req_id, "object": "chat.completion.chunk", "created": created,
+                                    "model": "qwen4-35b-a3b-lamq",
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                    "lamq_stats": dict(stats),
+                                })
+                            except Exception:
+                                client_disconnected = True
+                                rt.cancel_current()
+                    elif s.startswith("TOK:"):
+                        tid = int(s[4:])
+                        if tid in rt.stop_ids:
+                            saw_eos = True
+                            continue
+                        if saw_eos:
+                            continue
+                        collected_ids.append(tid)
+                        piece = utf8_dec.decode(rt.token_to_bytes(tid), final=False)
+                        if piece:
+                            now = time.perf_counter()
+                            if first_text_at is None:
+                                first_text_at = now
+                                first_chunk_tokens = len(collected_ids)
+                            if last_text_at is not None:
+                                max_gap = max(max_gap, now - last_text_at)
+                            last_text_at = now
+                            collected.append(piece)
+                            if stream and not client_disconnected:
+                                try:
+                                    write_sse({
+                                        "id": req_id, "object": "chat.completion.chunk", "created": created,
+                                        "model": "qwen4-35b-a3b-lamq",
+                                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                                    })
+                                except Exception:
+                                    client_disconnected = True
+                                    rt.cancel_current()
+                    elif s.startswith("DONE "):
+                        finished_at = time.perf_counter()
+                        tail_piece = utf8_dec.decode(b"", final=True)
+                        if tail_piece:
+                            collected.append(tail_piece)
+                            if stream and not client_disconnected:
+                                try:
+                                    write_sse({
+                                        "id": req_id, "object": "chat.completion.chunk", "created": created,
+                                        "model": "qwen4-35b-a3b-lamq",
+                                        "choices": [{"index": 0, "delta": {"content": tail_piece}, "finish_reason": None}],
+                                    })
+                                except Exception:
+                                    client_disconnected = True
+                        kv = _parse_kv_line(s)
+                        rt.active_accel = active_path(kv)
+                        rt.last_hw = {key:int(kv.get(key,0)) for key in ("gpu_calls","npu_calls","fc_fallback","npu_z","gpu_hint","npu_shared","lane_retry","hint_reads","hint_hits","npu_trunk","pack_hits","pack_made","pack_eligible","wide_rounds","peak_draft")}
+                        rt.last_hw.update({k:float(kv.get(k,0)) for k in ("hint_ms","shared_ms","trunk_wait_ms","draft_ms","verify_ms","moe_ms","dense_ms","head_ms","expert_wait_ms")})
+                        rt.last_hw["gpu_calls"] += rt.last_hw["gpu_hint"]
+                        rt.last_hw["npu_calls"] += rt.last_hw["npu_shared"] + rt.last_hw["npu_trunk"]
+                        rt.last_hw["fc_fallback"] += rt.last_hw["lane_retry"]
+                        stats.update(rt.last_hw)
+                        stats["accelerator"] = rt.active_accel
+                        stats["decode_tok_s"] = float(kv.get("tok_s", 0.0))
+                        stats["accept_pct"] = float(kv.get("accept", 0.0))
+                        stats["relaxed_tokens"] = int(kv.get("relaxed", 0))
+                        stats["drafted_tokens"] = int(kv.get("drafted", 0))
+                        stats["decode_tokens"] = int(kv.get("tokens", 0))
+                        stats["completion_tokens"] = len(collected_ids)
+                        # Time to the first decodable UTF-8 text, then only
+                        # count output tokens after that chunk. The last
+                        # sampling interval is included, the stop ID isn't.
+                        visible = len(collected_ids) - first_chunk_tokens if first_text_at is not None else 0
+                        elapsed = finished_at - first_text_at if first_text_at is not None else 0.0
+                        stats["visible_decode_tokens"] = visible
+                        stats["visible_decode_ms"] = round(elapsed * 1000, 3)
+                        stats["visible_decode_tok_s"] = round(visible / elapsed, 3) if visible and elapsed > 0 else None
+                        stats["first_text_ms"] = round((first_text_at-request_start)*1000, 1) if first_text_at else None
+                        stats["max_text_gap_ms"] = round(max_gap*1000, 1)
+                        stats["generation_ms"] = round((finished_at-request_start)*1000, 1)
+                        stats["eos"] = saw_eos
+                        stats["cancelled"] = bool(int(kv.get("cancelled", 0)))
+                        stats["rounds"] = int(kv.get("rounds", 0))
+                        if stats["decode_tokens"]+1 != len(collected_ids) + int(saw_eos):
+                            raise RuntimeError("incomplete token stream")
+                        stats["prefill_ms"] = float(kv.get("prefill_ms", stats.get("prefill_ms", 0.0)))
+                        stats["prefill_tok_s"] = float(kv.get("prefill_tok_s", stats.get("prefill_tok_s", 0.0)))
+                        stats["reused_tokens"] = int(kv.get("reused", stats.get("reused_tokens", 0)))
+                        stats["delta_tokens"] = int(kv.get("delta", stats.get("delta_tokens", 0)))
+                        stats["cold_mb_tok"] = float(kv.get("cold_mb_tok", 0.0))
+                        stats["peak_rss_mib"] = float(kv.get("rss", stats.get("peak_rss_mib", 0.0)))
+                        rt.cached_tokens = int(kv.get("cached", rt.cached_tokens))
+                        stats["cached_tokens"] = rt.cached_tokens
+                        rt.kv_stats["used"] = int(kv.get("kv_used", rt.kv_stats["used"]))
+                        rt.kv_stats["slots"] = int(kv.get("kv_slots", rt.kv_stats["slots"]))
+                        rt.kv_stats["hits"] = int(kv.get("kv_hits", rt.kv_stats["hits"]))
+                        rt.kv_stats["misses"] = int(kv.get("kv_misses", rt.kv_stats["misses"]))
+                        rt.kv_stats["written"] = int(kv.get("kv_written", rt.kv_stats["written"]))
+                        stats["kv_used"] = rt.kv_stats["used"]
+                        stats["kv_slots"] = rt.kv_stats["slots"]
+                        stats["kv_hits"] = rt.kv_stats["hits"]
+                        stats["kv_misses"] = rt.kv_stats["misses"]
+                        stats["kv_written"] = rt.kv_stats["written"]
+                        stats["log_line"] = (
+                            f"[DONE] {kv.get('tokens')} tok ({kv.get('rounds')} rnd) | "
+                            f"{stats['decode_tok_s']:.2f} tok/s | acc={stats['accept_pct']:.1f}% | "
+                            f"TTFT={stats['prefill_ms']:.0f}ms (reuse={stats['reused_tokens']}+d={stats['delta_tokens']}) | "
+                            f"KV={rt.kv_stats['used']}/{rt.kv_stats['slots']}p(m={rt.kv_stats['misses']},w={rt.kv_stats['written']}) | "
+                            f"cold={stats['cold_mb_tok']:.1f}MB/tok | RSS={stats['peak_rss_mib']:.0f}MiB"
+                        )
+                        break
+
+                finish_reason = "stop" if saw_eos or stats["cancelled"] else "length"
+                full_reply = "".join(collected)
+                if full_reply and collected_ids:
+                    rt.assistant_tok_cache[full_reply] = collected_ids
+                    if len(rt.assistant_tok_cache) > 32:
+                        rt.assistant_tok_cache.pop(next(iter(rt.assistant_tok_cache)))
+
+                if stream:
+                    if not client_disconnected:
+                        write_sse({
+                            "id": req_id, "object": "chat.completion.chunk", "created": created,
+                            "model": "qwen4-35b-a3b-lamq",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                            "lamq_stats": stats,
+                        })
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                else:
+                    full = "".join(collected)
+                    self._send_json(200, {
+                        "id": req_id, "object": "chat.completion", "created": created,
+                        "model": "qwen4-35b-a3b-lamq",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": full}, "finish_reason": finish_reason}],
+                        "lamq_stats": stats,
+                    })
+            except Exception as e:
+                # A broken pipe during the initial SSE headers otherwise leaves
+                # unread token records for the next request.
+                if rt.proc is not None:
+                    rt.cancel_current()
+                    rt._stop_daemon()
+                if not stream_started:
+                    self._send_json(500, {"error": str(e)})
+                elif not client_disconnected:
+                    try:
+                        write_sse({"error": {"message": str(e), "type": "inference_error"}})
+                    except OSError:
+                        pass
+            finally:
+                rt.busy = False
+                rt.lock.release()
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--model", default=os.path.expanduser("~/qwen4-3.5gb"))
+    ap.add_argument("--mtp-dir", default=os.path.expanduser("~/qwen4-mtp"))
+    ap.add_argument("--router-mode", default="fast", choices=["fast", "balanced", "stock"])
+    ap.add_argument("--draft-steps", type=int, default=2)
+    ap.add_argument("--prefill-batch", type=int, choices=range(1, 17), default=16)
+    ap.add_argument("--verify-top-k", type=int, default=8)
+    ap.add_argument("--verify-min-prob", type=float, default=0.0)
+    ap.add_argument("--verify-min-k", type=int, default=4)
+    ap.add_argument("--verify-keep-cached", type=int, default=1)
+    ap.add_argument("--max-seq", type=int, default=65536)
+    ap.add_argument("--kv-cache-mb", type=int, default=96)
+    ap.add_argument("--kv-swap-path", default="/mnt/optane/lamq_kv_swap.bin")
+    ap.add_argument("--cold-cache-mb", type=int, default=384)
+    ap.add_argument("--threads", type=int, default=7)
+    ap.add_argument("--max-tokens", type=int, default=6144)
+    ap.add_argument("--speed-profile", choices=("turbo", "quality", "custom"))
+    args = ap.parse_args()
+    if not args.speed_profile:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup_profile.txt"), encoding="utf8") as f:
+                args.speed_profile = f.read().strip()
+        except FileNotFoundError:
+            pass
+
+    mtp_dir = args.mtp_dir if (args.mtp_dir and os.path.isdir(args.mtp_dir)) else ""
+    rt = LamqRuntime({
+        "bin_path": os.path.join(os.path.dirname(os.path.abspath(__file__)), "build", "lamq_opi"),
+        "model_dir": args.model,
+        "accelerator": startup_accel(),
+        "mtp_dir": mtp_dir,
+        "router_mode": args.router_mode,
+        "draft_steps": args.draft_steps,
+        "prefill_batch": args.prefill_batch,
+        "verify_top_k": args.verify_top_k,
+        "verify_min_prob": args.verify_min_prob,
+        "verify_min_k": args.verify_min_k,
+        "verify_keep_cached": (args.verify_keep_cached != 0),
+        "max_seq": args.max_seq,
+        "kv_cache_mb": args.kv_cache_mb,
+        "kv_swap_path": args.kv_swap_path,
+        "cold_cache_mb": args.cold_cache_mb,
+        "threads": args.threads,
+        "max_tokens": args.max_tokens,
+        **(PROFILES.get(args.speed_profile, {}) if mtp_dir else {}),
+    })
+
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(rt))
+
+    def _graceful_exit(signum, _frame):
+        print(f"[lamq-web] Received signal {signum}, shutting down daemon...", flush=True)
+        try:
+            rt._stop_daemon()
+        except Exception:
+            pass
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _graceful_exit)
+    signal.signal(signal.SIGINT, _graceful_exit)
+
+    print(
+        f"[lamq-web] Listening on http://{args.host}:{args.port} | "
+        f"max_seq={args.max_seq} kv_pool={args.kv_cache_mb}MB K={rt.cfg['draft_steps']} "
+        f"topk={rt.cfg['verify_top_k']} mp={rt.cfg['verify_min_prob']:.2f} profile={profile_name(rt.cfg)} router={rt.cfg['router_mode']} LRU={args.cold_cache_mb}MB",
+        flush=True,
+    )
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        rt._stop_daemon()
+
+
+if __name__ == "__main__":
+    main()

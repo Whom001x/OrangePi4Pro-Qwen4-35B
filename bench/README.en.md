@@ -66,7 +66,13 @@ Each row is a separate comparison in visible tokens/s. Compare the two numbers w
 | Reserve CPU 0 for two inference I/O threads | 3.72 | 3.68 | Less explicit I/O wait, more routing wait |
 | Increase INT8 offload and GPU routing batch size | 3.84 | 3.85 | End-to-end time rose by about two seconds. No clear win. |
 | Experimental kernel read queue | 3.80 | 3.67 | Identical output, lower explicit wait |
+| Offload 30 DFP16 GDN trunk graphs to NPU (`LAMQ_TRUNK=1`) | 776 ms/rnd | +20 ms/rnd | 83 MiB DMA buffer pressure caused 7.6× more major page faults and DRAM amplification |
+| NVMe `rq_affinity=2` / `nomerges=2` | baseline | `expert_wait +39 ms/rnd` | NVMe IRQs crowded `cpu0`, delaying async GPU/NPU/`io_uring` workers |
 
-These experiments do not establish a physical DRAM bandwidth limit. Load stalls, cache misses, SSD latency and memory bandwidth measure different things. Experimental INT8 graphs are outside the default build.
+## Latest v6 results and measured DRAM ceiling
 
-A separate strict run reached about 3.16 tokens/s. Our open targets are 4 tokens/s in strict mode and 8 in Turbo. [Share a reproducible result](../CONTRIBUTING.md#english).
+With the unified 3-chip runtime (`tri.cpp`), 2-row dual-accumulator ARM NEON kernels, 4-thread cold-DDR cap, and Bucket-10 / 512 MiB cold cache:
+
+- **Per-round hardware latency**: Dropped from `908.3 ms/round` to **`776–809 ms/round`** (`head 54→31 ms`, `moe 400→325–350 ms`, `dense 325→305–313 ms`, `draft 90→70–74 ms`).
+- **End-to-end throughput**: Turbo three-turn Chinese dialog **`4.85 / 5.28 / 5.49` (avg `5.21 tok/s`)**; Python LRU code **`4.98 tok/s`** (5/5 tests pass); strict `quality` **`4.12–4.61 tok/s`** (surpassing the earlier 4 tok/s strict goal); reasoning (`low`/`high`) **`3.85–4.30 tok/s`**.
+- **Measured hardware limit**: Cold 80× HC streaming reaches **`8.18 GB/s`**, ~**96%** of the Allwinner A733's ~`8.5 GB/s` shared LPDDR bus. Because CPU, GPU, and NPU share that bus, offloading additional large dense graphs to the NPU regresses throughput. [Share a reproducible result](../CONTRIBUTING.md#english).

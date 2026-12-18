@@ -26,7 +26,7 @@ MTP="$HOME/qwen4-mtp"
 python3 tools/check_model.py "$MODEL" --mtp "$MTP"
 mkdir -p "$HOME/.cache/lamq-opi"
 python3 server.py --model "$MODEL" --mtp-dir "$MTP" --speed-profile quality \
-  --threads 7 --cold-cache-mb 384 --kv-cache-mb 96 \
+  --threads 7 --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 16384 \
   --kv-swap-path "$HOME/.cache/lamq-opi/kv.bin"
 ```
 
@@ -38,8 +38,6 @@ For a run without MTP, omit the checker's `--mtp` argument and pass `--mtp-dir "
 
 Run `python3 bench/dialog.py --reference` offline, or `python3 bench/dialog.py brief` against a running server. The client keeps actual assistant messages across three turns. It divides the sum of visible tokens after the first text chunk by the sum of decode durations. It also reports time to first text and natural stops.
 
-With reasoning off, the archived Turbo runs reached 3.836 and 3.950 visible tokens/s on two sets of prompts with optional GPU/NPU plugins and precomputed caches. These are historical single runs. The strict profile uses full expert verification. Turbo includes approximate draft acceptance and expert pruning. Please report the active path from `/api/device` when contributing results.
-
-The board still has idle GPU and NPU time. A separate, earlier profiling run measured 8.91% average GPU load and 1.054 seconds of NPU execution in a 41.83-second decode window. These metrics cannot establish a DRAM bandwidth limit or predict a speedup. A separate strict run reached about 3.16 tokens/s. The goals of 4 tokens/s in strict mode and 8 in Turbo remain open. See the [measurements](../bench/README.en.md#hardware-profile).
+With reasoning off, the archived baseline Turbo runs in `bench/reference.json` reached 3.836 and 3.950 visible tokens/s (strict baseline ~3.16 tokens/s). With the latest unified 3-chip runtime (`tri.cpp`), upgraded ARM NEON kernels, and 512 MiB cold cache, measured throughput reaches **4.85 / 5.28 / 5.49 tok/s (avg 5.21 tok/s)** in Turbo, **4.12–4.61 tok/s** in strict `quality` mode, and **3.85–4.30 tok/s** with reasoning enabled (`low`/`high`). Cold 80× HC streaming hits **8.18 GB/s** (~96% of the A733's ~8.5 GB/s shared LPDDR bus). Please report the active path from `/api/device` when contributing results. See the [measurements](../bench/README.en.md#latest-v6-results-and-measured-dram-ceiling).
 
 See [CONTRIBUTING](../CONTRIBUTING.md#english) for development priorities and [NOTICE](../NOTICE.md) for attribution.

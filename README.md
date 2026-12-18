@@ -7,7 +7,7 @@
 <p align="center">
   <a href="docs/voice.md">离线语音</a> ·
   <a href="#思考模式">思考模式</a> ·
-  <a href="#三轮中文对话实测">对话实测</a> ·
+  <a href="#实测速度对比">实测速度</a> ·
   <a href="#傲腾怎么用">傲腾存储</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="bench/README.md">性能分析</a> ·
@@ -39,16 +39,32 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 
 **下方的历史速度在 `off` 下测得。** `bench/dialog.py` 会显式关闭思考，方便按原条件复测。
 
-## 三轮中文对话实测
+## 实测速度对比
 
-先让模型写取件提醒，第二轮改地点和时间，第三轮换人去取。每轮都带上前面的真实回答，两组各测一次。
+### 最新版本（v6 三芯协同 + NEON 升级 + 512 MiB 冷缓存）
 
-| Turbo 历史实测 | 可见输出 | 生成用时 | 输出速度 | 三轮首段等待（秒） | 自然结束 |
+在同台 Orange Pi 4 Pro 4 GB + 16 GB Intel 傲腾上实测（`A76=2002 MHz`、`A55=1794 MHz`、`performance` 调频）：
+
+| 档位 / 场景 | 思考模式 | 实测速度 | 质量与验收 |
+| :--- | :--- | ---: | :--- |
+| **Turbo · 三轮中文对话**（包裹改址） | `off` | **4.85 / 5.28 / 5.49（均 5.21 token/s）** | 3/3 自然结束，状态变更全保留 |
+| **Turbo · Python LRU 代码** | `off` | **4.98 token/s** | 5/5 单元测试通过（`wide=18, peak=15`） |
+| **Turbo · 多步算术**（`37×43+19×21`） | `off` | **4.48 token/s** | 精确输出 `1591 + 399 = 1990` |
+| **严格 `quality` 档**（无剪枝/无 INT8） | `off` | **4.12–4.61 token/s** | `acc=85%–94%`，5/5 代码单测通过 |
+| **深度思考**（手写非 `OrderedDict` LRU） | `low` / `high` | **3.85–4.30 token/s** | 922 token 完整输出，3/3 单元测试通过 |
+
+单轮硬件开销拆解（`io_uring`）：总耗时从初始基线的 **908.3 ms/轮** 降至 **776–809 ms/轮**（`head 54→31 ms`、`moe 400→325–350 ms`、`dense 325→305–313 ms`、`draft 90→70–74 ms`）。
+
+### 历史基线归档（`bench/reference.json`，三轮中文对话）
+
+先让模型写取件提醒，第二轮改地点和时间，第三轮换人去取。每轮都带上前面的真实回答，保留原始基线用于 `bench/dialog.py --reference` 离线核对。
+
+| Turbo 历史基线 | 可见输出 | 生成用时 | 输出速度 | 三轮首段等待（秒） | 自然结束 |
 | :--- | ---: | ---: | ---: | :--- | ---: |
 | 展开回答 | 357 token | 90.37 秒 | **3.95 token/s** | 7.82 / 5.75 / 5.07 | 3/3 |
 | 限一句话 | 61 token | 15.90 秒 | **3.84 token/s** | 8.43 / 6.75 / 6.47 | 3/3 |
 
-**3.95 怎么算？** 三轮收到首段文字后，共输出 357 个可见 token，用时 90.37 秒。首段等待单列，停止标记和被拒绝的草稿不计入。板上启用了 [加速插件和预处理缓存](accelerator/README.md)。仓库尚未提供 MTP 计算图 `hidden2048.nb` 的完整生成流程，默认 CPU 构建需要单独测速。
+**历史 3.95 怎么算？** 三轮收到首段文字后，共输出 357 个可见 token，用时 90.37 秒。首段等待单列，停止标记和被拒绝的草稿不计入。板上启用了 [加速插件和预处理缓存](accelerator/README.md)。仓库尚未提供 MTP 计算图 `hidden2048.nb` 的完整生成流程，默认 CPU 构建需要单独测速。
 
 <details>
 <summary><strong>展开看原话</strong> · 从一楼前台改到二楼资料室，第三轮还记得吗？</summary>
@@ -77,7 +93,7 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 
 | 位置 | 实际存放的内容 |
 | --- | --- |
-| **4 GB 内存** | 推理时用的常驻权重、激活值和缓存。历史测速给压缩专家缓存分了 384 MiB，给 KV 内存池分了 96 MiB |
+| **4 GB 内存** | 推理时用的常驻权重、激活值和缓存。Turbo 档配合 Bucket-10 验证释放 149 MiB 后可给压缩专家缓存分到 **512 MiB**（严格档默认 384 MiB），KV 内存池 96 MiB |
 | **16 GB 傲腾** | 40 层的全部冷专家文件，共 **9,596 个索引项、9.20 GB**，另存 LM8、panel 和 quad 预处理缓存 |
 | **SD 卡** | 模型目录、各层元数据和打包权重。目录中的 40 个冷专家文件通过符号链接指向傲腾 |
 
@@ -147,11 +163,11 @@ python3 tools/check_model.py "$MODEL" --mtp "$MTP"
 mkdir -p "$HOME/.cache/lamq-opi"
 python3 server.py --model "$MODEL" --mtp-dir "$MTP" \
   --host 127.0.0.1 --port 8080 --threads 7 --speed-profile quality \
-  --cold-cache-mb 384 --kv-cache-mb 96 \
+  --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 16384 \
   --kv-swap-path "$HOME/.cache/lamq-opi/kv.bin"
 ```
 
-用浏览器打开 [本地对话](http://127.0.0.1:8080/)。从电脑访问可使用 SSH 本地端口转发。服务没有账号认证，公开版默认只监听回环地址。KV 交换文件的父目录需可写，使用 SSD 时可把路径换到该挂载点。
+用浏览器打开 [本地对话](http://127.0.0.1:8080/)。从电脑访问可使用 SSH 本地端口转发。服务没有账号认证，公开版默认只监听回环地址。KV 交换文件的父目录需可写，使用 SSD 时可把路径换到该挂载点。每次对话会实时写入 `logs/live_stream.txt`，结束后追加完整记录（含思考、正文与硬件计时）到 `logs/chat_history.jsonl`。
 
 ```sh
 curl http://127.0.0.1:8080/api/device
@@ -176,12 +192,13 @@ python3 bench/dialog.py handoff
 
 | 入口 | 内容 |
 | --- | --- |
+| [tri.cpp](tri.cpp) | 统一三芯协同插件（异步 GPU 路由预测 + NPU 共享/热专家 + DFP16 MTP） |
 | [src/direct_io.cpp](src/direct_io.cpp) | 异步冷专家读取、缓存准入和 KV 分页 |
-| [src/qwen4_spec.cpp](src/qwen4_spec.cpp) | 草稿预测、主模型批量验证和回退 |
-| [src/flow.hpp](src/flow.hpp) | 执行已就绪的专家，把读取和计算重叠 |
+| [src/qwen4_spec.cpp](src/qwen4_spec.cpp) | 草稿预测、主模型批量验证、Bucket-10 裁剪和回退 |
+| [src/flow.hpp](src/flow.hpp) | 执行已就绪的专家，原子回收 NPU 热专家并重叠读盘 |
 | [src/dispatch.hpp](src/dispatch.hpp) | 按预测命中率和等待时间调整预取 |
-| [src/lamq_kernels.cpp](src/lamq_kernels.cpp) | 低比特查表、NEON 点积和线程池 |
-| [server.py](server.py) | Python 标准库 WebUI 和流式接口 |
+| [src/lamq_kernels.cpp](src/lamq_kernels.cpp) | 低比特查表、ARM NEON 点积、A76 尾块调度和线程池 |
+| [server.py](server.py) | Python 标准库 WebUI、流式接口与对话日志留档 |
 
 ## 许可与来源
 

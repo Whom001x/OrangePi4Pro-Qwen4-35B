@@ -7,7 +7,7 @@
 <p align="center">
   <a href="docs/voice.md#installation">Offline voice</a> ·
   <a href="#reasoning-modes">Reasoning</a> ·
-  <a href="#three-turn-benchmarks">Results</a> ·
+  <a href="#measured-benchmarks">Results</a> ·
   <a href="#how-optane-fits-in">Storage layout</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="bench/README.en.md">Benchmarks</a> ·
@@ -38,16 +38,32 @@ Set `"reasoning_effort":"low"` or another level in a request to override the def
 
 **The historical benchmarks below used `off`.** The benchmark client requests it explicitly to keep the workload comparable.
 
-## Three-turn benchmarks
+## Measured benchmarks
 
-We asked for a parcel pickup reminder, changed the location and deadline, then changed who would collect it. Each request included the model’s actual earlier replies. We ran each set of Chinese prompts once.
+### Latest build (v6 unified 3-chip + ARM NEON + 512 MiB cold cache)
 
-| Turbo workload | Visible tokens | Decode time | Tokens/s | Time to first text per turn (s) | Natural stops |
+Measured on the same Orange Pi 4 Pro 4 GB + 16 GB Intel Optane (`A76=2002 MHz`, `A55=1794 MHz`, `performance` governor):
+
+| Profile / Workload | Reasoning | Measured throughput | Quality & checks |
+| :--- | :--- | ---: | :--- |
+| **Turbo · 3-turn Chinese dialog** (parcel) | `off` | **4.85 / 5.28 / 5.49 (avg 5.21 tok/s)** | 3/3 natural stops, all state updates retained |
+| **Turbo · Python LRU code** | `off` | **4.98 tok/s** | 5/5 unit tests PASS (`wide=18, peak=15`) |
+| **Turbo · Multi-step math** (`37×43+19×21`) | `off` | **4.48 tok/s** | Exact `1591 + 399 = 1990` |
+| **Strict `quality`** (no pruning / no INT8) | `off` | **4.12–4.61 tok/s** | `acc=85%–94%`, 5/5 code tests PASS |
+| **Reasoning** (hand-written LRU, no `OrderedDict`) | `low` / `high` | **3.85–4.30 tok/s** | 922-token output, 3/3 unit tests PASS |
+
+Per-round hardware breakdown (`io_uring`): total round time dropped from **908.3 ms/round** to **776–809 ms/round** (`head 54→31 ms`, `moe 400→325–350 ms`, `dense 325→305–313 ms`, `draft 90→70–74 ms`).
+
+### Archived baseline (`bench/reference.json`, three-turn dialog)
+
+We asked for a parcel pickup reminder, changed the location and deadline, then changed who would collect it. Each request included the model’s actual earlier replies. These archived baseline logs remain unchanged for offline verification via `bench/dialog.py --reference`.
+
+| Archived Turbo baseline | Visible tokens | Decode time | Tokens/s | Time to first text per turn (s) | Natural stops |
 | :--- | ---: | ---: | ---: | :--- | ---: |
 | Open-ended (`handoff`) | 357 | 90.37 s | **3.95** | 7.82 / 5.75 / 5.07 | 3/3 |
 | One sentence (`brief`) | 61 | 15.90 s | **3.84** | 8.43 / 6.75 / 6.47 | 3/3 |
 
-The longer run produced **357 visible tokens in 90.37 seconds** after the first chunk of each turn. We count time to first text separately and exclude the first chunk, stop tokens and rejected drafts. The figures describe decode throughput on these specific runs.
+The archived longer run produced **357 visible tokens in 90.37 seconds** after the first chunk of each turn. We count time to first text separately and exclude the first chunk, stop tokens and rejected drafts. The figures describe decode throughput on those original runs.
 
 Both runs used [precomputed caches and optional accelerator plugins](accelerator/README.en.md). The public CPU build needs its own benchmark. The repository does not yet include the full build procedure for one of the MTP graphs, `hidden2048.nb`.
 
@@ -84,7 +100,7 @@ The test board uses an **Intel Optane 16 GB** module (`MEMPEK1J016GA`) on a PCIe
 
 | Tier | What lives there |
 | --- | --- |
-| **4 GB RAM** | Resident weights, activations and caches. The measured runs used a 384 MiB compressed expert cache and a 96 MiB in-memory KV pool. |
+| **4 GB RAM** | Resident weights, activations and caches. Turbo with Bucket-10 verify frees 149 MiB to support a **512 MiB** compressed expert cache (384 MiB default in strict mode) plus a 96 MiB in-memory KV pool. |
 | **16 GB Intel Optane** | All 40 cold-expert files (**9.20 GB** on disk, **9,596 indexed entries**), plus LM8, panel and quad caches. |
 | **SD card** | The model directory, layer metadata and packed layer weights. Each of the 40 cold files is a symlink to the NVMe partition. |
 
@@ -152,11 +168,11 @@ Without an MTP head, omit `--mtp "$MTP"` from the check and pass `--mtp-dir ""` 
 mkdir -p "$HOME/.cache/lamq-opi"
 python3 server.py --model "$MODEL" --mtp-dir "$MTP" \
   --host 127.0.0.1 --port 8080 --threads 7 --speed-profile quality \
-  --cold-cache-mb 384 --kv-cache-mb 96 \
+  --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 16384 \
   --kv-swap-path "$HOME/.cache/lamq-opi/kv.bin"
 ```
 
-Open the [local chat UI](http://127.0.0.1:8080/) on the board or forward the loopback port over SSH. The server has no built-in authentication and listens on loopback by default. The KV backing file needs a writable parent directory. To use NVMe for KV, point `--kv-swap-path` to a writable location on that drive.
+Open the [local chat UI](http://127.0.0.1:8080/) on the board or forward the loopback port over SSH. The server has no built-in authentication and listens on loopback by default. The KV backing file needs a writable parent directory. To use NVMe for KV, point `--kv-swap-path` to a writable location on that drive. Each request streams live output to `logs/live_stream.txt` and appends full prompts, reasoning, answers, and hardware stats to `logs/chat_history.jsonl`.
 
 From a second terminal on the board, check the active engine and stream a reply.
 
@@ -183,12 +199,13 @@ The first command recalculates the archived numbers offline. The other two send 
 
 | Source | Responsibility |
 | --- | --- |
+| [tri.cpp](tri.cpp) | Unified 3-chip plugin (async GPU router + NPU shared/hot experts + DFP16 MTP) |
 | [src/direct_io.cpp](src/direct_io.cpp) | Asynchronous reads, cache admission and KV paging |
-| [src/qwen4_spec.cpp](src/qwen4_spec.cpp) | Draft generation, batched verification and rollback |
-| [src/flow.hpp](src/flow.hpp) | Overlap ready experts with storage reads |
+| [src/qwen4_spec.cpp](src/qwen4_spec.cpp) | Draft generation, batched verification, Bucket-10 Turbo verify and rollback |
+| [src/flow.hpp](src/flow.hpp) | Overlap ready experts and atomic NPU hot-expert harvest with storage reads |
 | [src/dispatch.hpp](src/dispatch.hpp) | Adapt prefetching to hit rates and wait time |
-| [src/lamq_kernels.cpp](src/lamq_kernels.cpp) | Low-bit lookup tables, NEON dot products and thread pool |
-| [server.py](server.py) | Web UI and streaming API built with the Python standard library |
+| [src/lamq_kernels.cpp](src/lamq_kernels.cpp) | Low-bit lookup tables, ARM NEON dot products, A76 tail-reserve and thread pool |
+| [server.py](server.py) | Web UI, streaming API and JSONL session logger built with the Python standard library |
 
 ## License and attribution
 

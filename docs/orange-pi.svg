@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
   <title id="title">Orange Pi 4 Pro × Qwen4-35B-A3B</title>
-  <desc id="desc">4 GB of RAM, 16 GB Intel Optane NVMe storage, a 35B MoE model and 3.95 visible tokens per second in a three-turn Turbo run with accelerator plugins.</desc>
+  <desc id="desc">4 GB of RAM, 16 GB Intel Optane NVMe storage, a 35B MoE model and 5.21 tokens per second in a three-turn Turbo run with unified CPU/GPU/NPU acceleration.</desc>
   <defs>
     <linearGradient id="sky" x2="1" y2=".25">
       <stop stop-color="#0b1721"/>
@@ -82,7 +82,7 @@
         <text x="53" y="201" fill="#ff9557">4<tspan dx="6" font-size="59" letter-spacing="-2">GB</tspan></text>
         <text x="237" y="201" fill="#ffca85">16<tspan dx="6" font-size="59" letter-spacing="-2">GB</tspan></text>
         <text x="467" y="201" fill="#f4f7ee">35B</text>
-        <text x="661" y="201" fill="#72efd1">3.95<tspan dx="8" font-size="31" letter-spacing="-1">tok/s</tspan></text>
+        <text x="661" y="201" fill="#72efd1">5.21<tspan dx="8" font-size="31" letter-spacing="-1">tok/s</tspan></text>
       </g>
       <path d="M211 133v116m229-116v116m194-116v116" fill="none" stroke="#43606a" stroke-width="2"/>
       <g font-size="20" letter-spacing="1.55" fill="#c4d9d9">

@@ -71,36 +71,60 @@ inline void kernel(const uint8_t* __restrict codes,const uint16_t* sc,const uint
         float32x4_t sums[B];
         for(int t=0;t<B;++t)sums[t]=vdupq_n_f32(0);
         for(int b=0;b<blocks;++b){
-            int32x4_t acc[B];
-            for(int t=0;t<B;++t)acc[t]=vdupq_n_s32(0);
-            if (b+2<blocks) __builtin_prefetch(p+2*Bits*32,0,0);
-            auto reduce=[&](int8x16x4_t w,int k){
-                #pragma GCC unroll 12
-                for(int t=0;t<B;++t){
-                    const int8x16_t a=vld1q_s8(x+t*n+64*b+k);
-                    acc[t]=vdotq_laneq_s32(acc[t],w.val[0],a,0);
-                    acc[t]=vdotq_laneq_s32(acc[t],w.val[1],a,1);
-                    acc[t]=vdotq_laneq_s32(acc[t],w.val[2],a,2);
-                    acc[t]=vdotq_laneq_s32(acc[t],w.val[3],a,3);
-                }
-            };
-            if constexpr(Bits==5){
+            if constexpr(Bits==5 && B!=2) {
+                int32x4_t acc0[B], acc1[B];
+                for(int t=0;t<B;++t){acc0[t]=vdupq_n_s32(0);acc1[t]=vdupq_n_s32(0);}
+                if (b+4<blocks) __builtin_prefetch(p+4*Bits*32,0,0);
+                auto reduce2=[&](const int8x16x4_t& w,int k){
+                    #pragma GCC unroll 8
+                    for(int t=0;t<B;++t){
+                        const int8x16_t a=vld1q_s8(x+t*n+64*b+k);
+                        acc0[t]=vdotq_laneq_s32(acc0[t],w.val[0],a,0);
+                        acc1[t]=vdotq_laneq_s32(acc1[t],w.val[1],a,1);
+                        acc0[t]=vdotq_laneq_s32(acc0[t],w.val[2],a,2);
+                        acc1[t]=vdotq_laneq_s32(acc1[t],w.val[3],a,3);
+                    }
+                };
                 #pragma GCC unroll 2
                 for (int k=0;k<64;k+=32){
                     int8x16x4_t lo,hi;load5(p,lut5,lo,hi);
-                    reduce(lo,k);reduce(hi,k+16);p+=80;
+                    reduce2(lo,k);reduce2(hi,k+16);p+=80;
                 }
+                for(int t=0;t<B;++t)
+                    sums[t]=vfmaq_n_f32(sums[t],vcvtq_f32_s32(vaddq_s32(acc0[t],acc1[t])),sx[t*blocks+b]);
             } else {
-                #pragma GCC unroll 4
-                for(int k=0;k<64;k+=16){
-                    int8x16x4_t w;
-                    if constexpr(Bits==6)w=load6(p,lut6);
-                    else w=vld1q_s8_x4(reinterpret_cast<const int8_t*>(p));
-                    reduce(w,k);p+=8*Bits;
+                int32x4_t acc[B];
+                for(int t=0;t<B;++t)acc[t]=vdupq_n_s32(0);
+                constexpr int pf = (Bits==8) ? 4 : 2;
+                if (b+pf<blocks) __builtin_prefetch(p+pf*Bits*32,0,0);
+                auto reduce=[&](int8x16x4_t w,int k){
+                    #pragma GCC unroll 12
+                    for(int t=0;t<B;++t){
+                        const int8x16_t a=vld1q_s8(x+t*n+64*b+k);
+                        acc[t]=vdotq_laneq_s32(acc[t],w.val[0],a,0);
+                        acc[t]=vdotq_laneq_s32(acc[t],w.val[1],a,1);
+                        acc[t]=vdotq_laneq_s32(acc[t],w.val[2],a,2);
+                        acc[t]=vdotq_laneq_s32(acc[t],w.val[3],a,3);
+                    }
+                };
+                if constexpr(Bits==5){
+                    #pragma GCC unroll 2
+                    for (int k=0;k<64;k+=32){
+                        int8x16x4_t lo,hi;load5(p,lut5,lo,hi);
+                        reduce(lo,k);reduce(hi,k+16);p+=80;
+                    }
+                } else {
+                    #pragma GCC unroll 4
+                    for(int k=0;k<64;k+=16){
+                        int8x16x4_t w;
+                        if constexpr(Bits==6)w=load6(p,lut6);
+                        else w=vld1q_s8_x4(reinterpret_cast<const int8_t*>(p));
+                        reduce(w,k);p+=8*Bits;
+                    }
                 }
+                for(int t=0;t<B;++t)
+                    sums[t]=vfmaq_n_f32(sums[t],vcvtq_f32_s32(acc[t]),sx[t*blocks+b]);
             }
-            for(int t=0;t<B;++t)
-                sums[t]=vfmaq_n_f32(sums[t],vcvtq_f32_s32(acc[t]),sx[t*blocks+b]);
         }
         auto scale=vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc+r)));
         for(int t=0;t<B;++t){

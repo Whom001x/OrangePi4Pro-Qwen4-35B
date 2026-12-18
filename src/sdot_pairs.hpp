@@ -29,7 +29,53 @@ void project(const uint32_t* __restrict codes, const uint16_t* scales, const uin
     const int bytes = blocks * 4 * group;
     float factor[BS];
     for (int t=0; t<BS; ++t) factor[t] = (mul ? mul[t] : 1.f) * lut_scale;
-    for (int r=r0; r<r1; ++r) {
+    int r = r0;
+    if constexpr (BS == 1) {
+        const int8_t* xp0 = x[0];
+        const float* xsp0 = xs[0];
+        float* yp0 = y[0];
+        const float f0 = factor[0];
+        // 2-row dual-accumulator path: shares x loads and doubles SDOT ILP (+8.7%..11.9% on A733)
+        for (; r + 1 < r1; r += 2) {
+            auto p0 = reinterpret_cast<const uint8_t*>(codes) + static_cast<size_t>(r) * bytes;
+            auto p1 = p0 + bytes;
+            float s0 = 0.f, s1 = 0.f;
+            for (int b = 0; b < blocks; ++b, p0 += 4 * group, p1 += 4 * group) {
+                if (b + 4 < blocks) {
+                    __builtin_prefetch(p0 + 16 * group, 0, 0);
+                    __builtin_prefetch(p1 + 16 * group, 0, 0);
+                }
+                uint64_t a0, c0, d0, e0 = 0, a1, c1, d1, e1 = 0;
+                std::memcpy(&a0, p0, 8); std::memcpy(&c0, p0 + group, 8); std::memcpy(&d0, p0 + 2 * group, 8);
+                std::memcpy(&a1, p1, 8); std::memcpy(&c1, p1 + group, 8); std::memcpy(&d1, p1 + 2 * group, 8);
+                if (b + 1 < blocks) {
+                    std::memcpy(&e0, p0 + 3 * group, 8); std::memcpy(&e1, p1 + 3 * group, 8);
+                } else {
+                    std::memcpy(&e0, p0 + 3 * group, group); std::memcpy(&e1, p1 + 3 * group, group);
+                }
+                const auto* xb = xp0 + b * 64;
+                const int8x16_t vx0 = vld1q_s8(xb), vx1 = vld1q_s8(xb + 16);
+                const int8x16_t vx2 = vld1q_s8(xb + 32), vx3 = vld1q_s8(xb + 48);
+                int32x4_t acc0a = vdotq_s32(vdupq_n_s32(0), expand<K>(a0, lut), vx0);
+                int32x4_t acc0b = vdotq_s32(vdupq_n_s32(0), expand<K>(c0, lut), vx1);
+                int32x4_t acc1a = vdotq_s32(vdupq_n_s32(0), expand<K>(a1, lut), vx0);
+                int32x4_t acc1b = vdotq_s32(vdupq_n_s32(0), expand<K>(c1, lut), vx1);
+                acc0a = vdotq_s32(acc0a, expand<K>(d0, lut), vx2);
+                acc0b = vdotq_s32(acc0b, expand<K>(e0, lut), vx3);
+                acc1a = vdotq_s32(acc1a, expand<K>(d1, lut), vx2);
+                acc1b = vdotq_s32(acc1b, expand<K>(e1, lut), vx3);
+                const float scx = xsp0[b];
+                s0 += float(vaddvq_s32(vaddq_s32(acc0a, acc0b))) * scx;
+                s1 += float(vaddvq_s32(vaddq_s32(acc1a, acc1b))) * scx;
+            }
+            __fp16 sc0, sc1;
+            std::memcpy(&sc0, scales + r, 2); std::memcpy(&sc1, scales + r + 1, 2);
+            float v0 = s0 * float(sc0) * f0, v1 = s1 * float(sc1) * f0;
+            if (add) { yp0[r] += v0; yp0[r + 1] += v1; }
+            else     { yp0[r]  = v0; yp0[r + 1]  = v1; }
+        }
+    }
+    for (; r<r1; ++r) {
         auto p = reinterpret_cast<const uint8_t*>(codes) + static_cast<size_t>(r)*bytes;
         float sum[BS]{};
         for (int b=0; b<blocks; ++b, p+=4*group) {
@@ -43,11 +89,11 @@ void project(const uint32_t* __restrict codes, const uint16_t* scales, const uin
             const auto w0=expand<K>(a,lut), w1=expand<K>(c,lut), w2=expand<K>(d,lut), w3=expand<K>(e,lut);
             for(int t=0; t<BS; ++t) {
                 const auto* xp = x[t] + b*64;
-                int32x4_t acc=vdotq_s32(vdupq_n_s32(0),w0,vld1q_s8(xp));
-                acc=vdotq_s32(acc,w1,vld1q_s8(xp+16));
-                acc=vdotq_s32(acc,w2,vld1q_s8(xp+32));
-                acc=vdotq_s32(acc,w3,vld1q_s8(xp+48));
-                sum[t] += float(vaddvq_s32(acc))*xs[t][b];
+                int32x4_t acc0=vdotq_s32(vdupq_n_s32(0),w0,vld1q_s8(xp));
+                int32x4_t acc1=vdotq_s32(vdupq_n_s32(0),w1,vld1q_s8(xp+16));
+                acc0=vdotq_s32(acc0,w2,vld1q_s8(xp+32));
+                acc1=vdotq_s32(acc1,w3,vld1q_s8(xp+48));
+                sum[t] += float(vaddvq_s32(vaddq_s32(acc0,acc1)))*xs[t][b];
             }
         }
         __fp16 sc;

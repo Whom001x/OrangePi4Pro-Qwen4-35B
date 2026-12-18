@@ -1,6 +1,7 @@
 #pragma once
 #include "direct_io.hpp"
 #include "rankpack.hpp"
+#include "lanes.hpp"
 #include <atomic>
 #include <array>
 #include <exception>
@@ -8,14 +9,16 @@
 #include <cstdint>
 #include <utility>
 #include <chrono>
+#include <arm_neon.h>
 
 namespace lamq::flow {
 // One worker team for a whole MoE wave. A completed DMA is eligible for GU
 // immediately. The last GU tile prepares the activation and releases DN.
-// Only the master touches DirectColdStore or its LRU. Results remain indexed
-// by token and router rank so additions are independent of completion order.
+// The NPU hot expert runs off-queue so no CPU core blocks waiting for NPU
+// while any CPU GU or DN tile is available.
 struct Work {
     ColdExpertView cv{};
+    bool on_npu=false;
     rankpack::Ticket panel;
     const QuantLutI8* gu{};
     const QuantLutI8* dn{};
@@ -25,7 +28,6 @@ struct Work {
 
 struct alignas(64) Cursor {
     std::atomic<int> next{0};
-    // Claim a row range without crossing a single expert's matrix boundary.
     template<int rows> bool claim(int limit, int span, int& i,int& a,int& b) {
         int n=next.load(std::memory_order_relaxed);
         while(n<limit*rows) {
@@ -51,6 +53,7 @@ struct Scratch {
     float* dy[capacity];
     float mult[capacity];
     Work work[capacity];
+    Work npu_slot;
     std::atomic<Work*> down[capacity];
 };
 
@@ -62,13 +65,11 @@ struct alignas(64) Stats {
 template<class Routes, class Tables>
 void execute(HeteroThreadPool& pool,DirectColdStore* store, int pending,
         const ColdExpertView* initial, int resident, const Routes& routes, const Tables& tables,
-        const int8_t* x, const float* scale, float* weighted,int k,Stats* stats,int layer) {
+        const int8_t* x, const float* scale, float* weighted,int k,Stats* stats,int layer,int selected=-1) {
     using clock=std::chrono::steady_clock;
     int total=resident+pending;
     if(!total)return;
     if(total>Scratch::capacity)throw std::runtime_error("invalid expert wave");
-    // Owned by the dispatching thread. The worker closures capture this pointer,
-    // never a reference to another worker's TLS.
     static thread_local std::unique_ptr<Scratch> local;
     if (!local) local.reset(new Scratch);
     Scratch* s=local.get();
@@ -78,20 +79,22 @@ void execute(HeteroThreadPool& pool,DirectColdStore* store, int pending,
     alignas(64) std::atomic<int> published{0};
     alignas(64) std::atomic<int> dn_size{0};
     alignas(64) std::atomic<bool> abort{false};
+    alignas(64) std::atomic<bool> npu_claimed{false};
     std::exception_ptr failure;
     int filled=0, next_slot=0;
+    bool has_npu=false;
     for(int i=0;i<total;++i)s->down[i].store(nullptr,std::memory_order_relaxed);
-    auto submit=[&](const ColdExpertView& v) {
+    auto fill_work=[&](Work& w,const ColdExpertView& v,bool try_npu){
         const auto& r=routes[v.expert_id];
-        Work& w=s->work[filled];
         if(r.count<=0 || next_slot+r.count>Scratch::capacity)throw std::runtime_error("invalid routing table");
         w.cv=v;w.gu=tables[int(v.gu_fmt)];w.dn=tables[int(v.dn_fmt)];
         if(!w.gu||!w.dn||!v.dn_sin_bits)throw std::runtime_error("invalid expert format");
         w.gu_done.store(0,std::memory_order_relaxed);
         w.offset=next_slot;w.count=r.count;
+        w.on_npu=false;
         const bool ok=(v.gu_fmt==QuantFmt::RTR2 && w.gu->pair_rtr2.size()==16384)
                    || (v.gu_fmt==QuantFmt::RTR3 && w.gu->pair_rtr3.size()==32768);
-        w.panel=ok ? memo.find(layer,v.expert_id) : rankpack::Ticket{};
+        w.panel=(ok && !try_npu) ? memo.find(layer,v.expert_id) : rankpack::Ticket{};
         for(int j=0;j<r.count;++j) {
             int tok=r.toks[j], slot=next_slot++;
             s->gx[slot]=x+tok*2048; s->gs[slot]=scale+tok*32;
@@ -104,9 +107,32 @@ void execute(HeteroThreadPool& pool,DirectColdStore* store, int pending,
             s->dy[slot]=weighted+(tok*k+r.ranks[j])*2048;
             s->mult[slot]=r.rws[j];
         }
+        if(try_npu){
+            alignas(64) int8_t nx[4*2048];alignas(64) float ns[4*32];
+            for(int j=0;j<r.count;++j){
+                std::memcpy(nx+2048*j,s->gx[w.offset+j],2048);
+                std::memcpy(ns+32*j,s->gs[w.offset+j],32*sizeof(float));
+            }
+            w.on_npu=lanes.post_hot(layer,r.count,nx,ns);
+        }
+    };
+    auto submit=[&](const ColdExpertView& v) {
+        const auto& r=routes[v.expert_id];
+        if(!has_npu && selected>=0 && v.expert_id==selected && r.count<=4){
+            fill_work(s->npu_slot,v,true);
+            if(s->npu_slot.on_npu){has_npu=true;return;}
+            // NPU reject fallback: reuse the same prepared offsets in CPU queue.
+            Work& dst=s->work[filled];
+            dst.cv=s->npu_slot.cv;dst.on_npu=false;dst.panel=s->npu_slot.panel;dst.gu=s->npu_slot.gu;dst.dn=s->npu_slot.dn;dst.offset=s->npu_slot.offset;dst.count=s->npu_slot.count;
+            dst.gu_done.store(0,std::memory_order_relaxed);
+            published.store(++filled,std::memory_order_release);
+            return;
+        }
+        fill_work(s->work[filled],v,false);
         published.store(++filled,std::memory_order_release);
     };
     for(int i=0;i<resident;++i)submit(initial[i]);
+    const int total_cpu=total-int(has_npu);
     auto activate=[&](Work& w){
         alignas(64) int8_t signs[512];
         alignas(64) float mid[512], tmp[512];
@@ -120,6 +146,25 @@ void execute(HeteroThreadPool& pool,DirectColdStore* store, int pending,
         int i=dn_size.fetch_add(1,std::memory_order_relaxed);
         s->down[i].store(&w,std::memory_order_release);
     };
+    auto finish_npu=[&](){
+        Work& w=s->npu_slot;
+        const auto& v=w.cv; const auto* z=w.gu; int o=w.offset;
+        float* y=s->gy[o];
+        if(lanes.get_hot(layer,w.count,y)){
+            const float zs=z->scale;
+            for(int row=0;row<1024;row+=4){
+                float32x4_t vs=vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(v.gu_scales+row))),zs);
+                for(int t=0;t<w.count;++t){
+                    float* p=y+t*1024+row;
+                    vst1q_f32(p,vmulq_f32(vld1q_f32(p),vs));
+                }
+            }
+        }else{
+            gemm_rtr_sdot_rows_batch(v.gu_codes,v.gu_scales,z->table.data(),z->pair_rtr2.data(),z->scale,
+                s->gx+o,s->gs+o,s->gy+o,nullptr,w.count,0,1024,2048,v.gu_fmt,false,z->pair_rtr3.data());
+        }
+        activate(w);
+    };
     auto t0=clock::now();
     double idle=0;
     int late=0;
@@ -131,17 +176,22 @@ void execute(HeteroThreadPool& pool,DirectColdStore* store, int pending,
                 idle+=std::chrono::duration<double,std::milli>(clock::now()-t).count();
                 ++late;submit(cv);
             }
-            while(filled<total&&store->try_pop_next(cv))submit(cv);
+            while(filled<total_cpu&&store->try_pop_next(cv))submit(cv);
         }catch(...){failure=std::current_exception();abort.store(true,std::memory_order_release);}
     };
     pool.parallel_team([&](int id, bool big){
         for(;;) {
             if(abort.load(std::memory_order_acquire))return;
-            if(id==0 && filled<total) { poll(false); if (failure) return; }
+            if(id==0 && filled<total_cpu) { poll(false); if (failure) return; }
+            // Non-blocking harvest of completed NPU hot expert (zero CPU stall!)
+            if(has_npu && !npu_claimed.load(std::memory_order_relaxed) && lanes.hot_ready()){
+                if(!npu_claimed.exchange(true,std::memory_order_acq_rel)){
+                    finish_npu();
+                    continue;
+                }
+            }
             int i,a,b;
             int n=published.load(std::memory_order_acquire);
-            // Give priority to input projections. All workers may then
-            // take output blocks from completed experts as soon as IO stalls.
             int left=n*1024-gu.next.load(std::memory_order_relaxed);
             if (left>0 && gu.claim<1024>(n, left>720?(big?80:24):(big?24:8),i,a,b)){
                 Work& w=s->work[i];
@@ -162,13 +212,19 @@ void execute(HeteroThreadPool& pool,DirectColdStore* store, int pending,
             if(j>=total)return;
             auto* w=s->down[j].load(std::memory_order_acquire);
             if(w) {
-                if(!dn.claim<2048>(j+1,(j+1<total || n<total)?(big?192:64):(big?64:16),i,a,b))continue;
+                if(!dn.claim<2048>(j+1,(j+1<total || n<total_cpu)?(big?192:64):(big?64:16),i,a,b))continue;
                 const auto& v=w->cv; const auto* z=w->dn;int o=w->offset;
                 gemm_rtr_sdot_rows_batch(v.dn_codes,v.dn_scales,z->table.data(),z->pair_rtr2.data(),z->scale,
                     s->dx+o,s->ds+o,s->dy+o,s->mult+o,w->count,a,b,512,v.dn_fmt,false,z->pair_rtr3.data());
                 continue;
             }
-            if (id==0 && filled<total)poll(true);
+            if(has_npu && !npu_claimed.load(std::memory_order_relaxed)){
+                if(!npu_claimed.exchange(true,std::memory_order_acq_rel)){
+                    finish_npu();
+                    continue;
+                }
+            }
+            if (id==0 && filled<total_cpu)poll(true);
             else asm volatile("yield" ::: "memory");
         }
     });

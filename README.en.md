@@ -1,8 +1,8 @@
 [简体中文](README.md) · **English**
 
-# Running a 35B model on 4 GB of RAM and 16 GB of Intel Optane
+# Running a 35B model on 4 GB RAM and 16 GB Intel Optane at 5.21 tok/s
 
-![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. A three-turn Turbo run reached 3.95 tokens per second.](docs/orange-pi.svg)
+![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. A three-turn Turbo run reached 5.21 tokens per second.](docs/orange-pi.svg)
 
 <p align="center">
   <a href="docs/voice.md#installation">Offline voice</a> ·
@@ -12,13 +12,17 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="bench/README.en.md">Benchmarks</a> ·
   <a href="accelerator/README.en.md">GPU and NPU</a> ·
-  <a href="#where-to-help">Contribute</a>
+  <a href="#optimization-progress-and-hardware-limits">Hardware limits</a>
 </p>
 
 **Qwen4-35B-A3B runs offline on an Orange Pi 4 Pro.** The board keeps frequently used experts in RAM and fetches other experts from a 16 GB Intel Optane NVMe drive. An SD card holds the rest of the model files. All inference runs on the board. You can use a browser, the command line or a streaming HTTP API.
 
 > [!IMPORTANT]
-> **There is still room to improve.** We measured **3.95 tokens/s** in one three-turn conversation using approximate Turbo decoding with reasoning off. A separate strict run reached **3.16 tokens/s**. The GPU and NPU still spend time idle. Help us reach **4 tokens/s in strict mode** and **8 tokens/s in Turbo** while keeping multi-turn replies coherent.
+> **Latest measured throughput (unified 3-chip runtime + ARM NEON kernels + 512 MiB cold cache):**
+> - **Turbo (`off`)**: Three-turn Chinese dialog reached **4.85 / 5.28 / 5.49 tok/s (avg 5.21 tok/s)**; Python LRU code **4.98 tok/s** (5/5 unit tests pass); arithmetic **4.48 tok/s** (exact).
+> - **Strict `quality` (`off`, no pruning / no INT8 approximation)**: **4.12–4.61 tok/s** (85%–94% draft acceptance, 5/5 code tests pass) — surpassing our earlier 4 tok/s strict goal.
+> - **Reasoning (`low` / `high`)**: **3.85–4.30 tok/s** (922-token hand-written LRU passed 3/3 unit tests). Default `max_tokens` is now **16,384** (configurable up to **32,768**), with automatic logging to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
+> - **Measured hardware ceiling**: Per-round hardware latency dropped from **908 ms to 776–809 ms**. Cold 80× HC streaming hits **8.18 GB/s**, ~**96%** of the Allwinner A733's ~8.5 GB/s shared LPDDR bus. Offloading additional large DFP16 dense graphs to the NPU (`LAMQ_TRUNK`) regressed `dense_ms` by +20 ms/round and increased major page faults 7.6× due to shared-DRAM amplification and 83 MiB DMA buffer pressure, so it remains disabled.
 
 ## Reasoning modes
 
@@ -90,16 +94,18 @@ A mixture-of-experts model uses a subset of experts at each step. When the route
 
 Other local NVMe drives with direct I/O support can be used. The 9.20 GB figure covers the cold files on this particular board. Budget additional storage for the other weights, caches and KV backing file.
 
-## Where to help
+## Optimization progress and hardware limits
 
-An early, separate trace measured **8.9% average GPU load** and **2.5% of the decode window spent executing NPU graphs**, using different counters. In a paired test, a larger GPU batch and more INT8 offload moved throughput from 3.84 to 3.85 tokens/s. We have yet to establish whether DRAM bandwidth is saturated. [Profiling notes and negative results](bench/README.en.md#hardware-profile)
+Building on the archived baseline (`reference.json`, 3.95 tok/s Turbo / 3.16 tok/s strict), this release includes:
 
-| Area | Current behavior | An experiment worth trying |
+| Area | Implemented changes | Measured impact |
 | --- | --- | --- |
-| CPU and memory | ARM NEON kernels unpack low-bit weights and compute dot products. | [Reuse one weight load across more token positions.](src/sdot_tile.hpp) |
-| GPU and NPU | The GPU predicts experts to prefetch. The NPU handles shared-expert gate and up projections. | [Measure whether earlier prefetch hides enough I/O to justify synchronization.](lanes.cpp) |
-| Optane | The scheduler runs ready experts while reads are in flight. | [Track useful prefetches, bytes read and stalls per visible token.](src/dispatch.hpp) |
-| Multi-token prediction (MTP) | The model drafts several tokens, then verifies them together. | [Measure extra experts fetched per accepted draft token.](src/qwen4_spec.cpp) |
+| **Unified 3-chip runtime** | [tri.cpp](tri.cpp), [src/lanes.hpp](src/lanes.hpp), [src/flow.hpp](src/flow.hpp): dedicated async `cpu0` worker threads for PowerVR GPU router forecasting and VIP9000 NPU (40× shared + 40× top-hot INT8 experts + exact DFP16 MTP `fc_hidden`), lock-free atomic harvest (`tri_ready`), and 256-entry cached CPU `fc_embedding` | Per-round hardware time `908 ms → 776–809 ms`; Draft `90 → 70–74 ms` |
+| **Bit-exact ARM NEON** | [src/sdot_pairs.hpp](src/sdot_pairs.hpp) / [src/directdot.hpp](src/directdot.hpp) 2-row dual-accumulator RTR2/RTR3 MoE kernels; [src/panel.hpp](src/panel.hpp) / [src/panel.cpp](src/panel.cpp) / [src/splitdot.hpp](src/splitdot.hpp) LM5/LM6/LM8 prefetch & `splitdot` dispatch; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) pipelined `vrecpeq`+NR reciprocal and A76 tail-reserve | MoE `400 → 325–350 ms`, Dense `325 → 305–313 ms` (bit-exact) |
+| **Memory & bandwidth tuning** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 4-thread cold-DDR cap for HC LM8 panels (8.18 GB/s peak), zero-malloc TLS scratch, Bucket-10 Turbo verify (freeing 149 MiB for `--cold-cache-mb 512`), and relaxed elastic Turbo drafts up to 7–8 tokens/round | Head `54 → 31 ms`; Turbo 3-turn avg **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s** |
+| **Server & logging** | [server.py](server.py) default `max_tokens=16384` (up to 32,768), `MALLOC_MMAP_THRESHOLD_=16 MiB`, live streaming (`logs/live_stream.txt`) and persistent JSONL (`logs/chat_history.jsonl`) recording | Long reasoning runs and multi-turn metrics saved automatically |
+
+While an early trace showed low standalone GPU (8.9%) and NPU (2.5%) utilization, current microbenchmarks show the Allwinner A733 is fundamentally bound by its **~8.5 GB/s shared LPDDR bus** (cold 80× HC already reaches **8.18 GB/s ≈ 96%**) and the **PCIe 3.0 ×1 Optane link (~629 MB/s)**. Further large gains require higher arithmetic intensity per byte read, longer accepted MTP bursts, or wider memory buses. [Historical profiling notes and negative results](bench/README.en.md#hardware-profile)
 
 **We welcome hardware measurements and small, reproducible PRs.** Run the same prompts before and after the change. Share the configuration, time to first text, visible throughput, natural stops and at least one complete public reply. No board handy? You can [check the benchmark math offline](#reproduce-the-results) or add tests for strict decoding.
 

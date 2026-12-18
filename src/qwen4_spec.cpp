@@ -281,6 +281,7 @@ void Qwen4Engine::load_mtp(const std::string& mtp_dir) {
     mtp_.loaded = true;
     if (cfg_.num_experts==256 && cfg_.hidden_size==2048 && cfg_.shared_expert_intermediate_size==512 && use_sdot_)
         lanes.init(layers_);
+    if(std::getenv("LAMQ_TRI"))lanes.bind_tri(layers_,mtp_.fc_hid_bf16,mtp_.fc_emb_bf16);
     if(std::getenv("LAMQ_MTP_PLUGIN")) active_fusion(mtp_.fc_emb_bf16);
 
     if (cfg_.linear_key_head_dim!=128 || cfg_.linear_value_head_dim!=128)
@@ -311,10 +312,14 @@ void Qwen4Engine::run_linear_batch(const PackedLinear& lin, const float* x, floa
     int nb = lin.n >> 6;
     if (use_sdot_ && (lin.n % 64 == 0) &&
         (lin.fmt == QuantFmt::LM4 || lin.fmt == QuantFmt::LM5 || lin.fmt == QuantFmt::LM6 || lin.fmt == QuantFmt::LM8)) {
-        std::vector<int8_t> xq8(static_cast<size_t>(B) * lin.n);
-        std::vector<float> xsc(static_cast<size_t>(B) * nb);
-        // One private transform buffer per worker. Long input rows (HC)
-        // are independent; prepare them across cores before multichannel SDOT.
+        static thread_local std::vector<int8_t> xq8_tls;
+        static thread_local std::vector<float> xsc_tls;
+        xq8_tls.resize(static_cast<size_t>(B) * lin.n);
+        xsc_tls.resize(static_cast<size_t>(B) * nb);
+        int8_t* xq8_p = xq8_tls.data();
+        float* xsc_p = xsc_tls.data();
+        const size_t xq8_sz = xq8_tls.size();
+        // Capture raw pointers on caller because workers have separate TLS!
         auto prep=[&](int lo,int hi){
             alignas(64) float local[8192];
             std::vector<float> extra;
@@ -322,28 +327,30 @@ void Qwen4Engine::run_linear_batch(const PackedLinear& lin, const float* x, floa
             float* xr=lin.n<=8192?local:extra.data();
             for(int t=lo;t<hi;++t){
                 rht_in_f32(x+size_t(t)*lin.n,lin.s_in,xr,lin.n);
-                quantize_x_q8_blk64(xr,xq8.data()+size_t(t)*lin.n,xsc.data()+size_t(t)*nb,lin.n);
+                quantize_x_q8_blk64(xr,xq8_p+size_t(t)*lin.n,xsc_p+size_t(t)*nb,lin.n);
             }
         };
         if(B>=3 && lin.n>=4096)pool_.parallel_for(B,1,prep);
         else prep(0,B);
         int bits = (lin.fmt == QuantFmt::LM8) ? 8 : (lin.fmt == QuantFmt::LM6 ? 6 : (lin.fmt == QuantFmt::LM5 ? 5 : 4));
         if (lin.panel) {
+            static const int lm8_panel_lim = std::clamp(int(env_float("LAMQ_LM8_PANEL_THREADS", 4)), 0, 8);
+            const int lim = (bits == 8 && (lin.n >= 8192 || (lin.m >= 8192 && lin.n <= 512))) ? lm8_panel_lim : 0;
             pool_.parallel_for(lin.m/4, lin.n>=8192 ? 2 : lin.n<=512 ? 32 : 8, [&](int a, int b) {
                 panel_sdot(lin.panel,lin.scales_f16,lin.lut_u8,lin.lut_i8_scale,
-                           xq8.data(),xsc.data(),y,y_stride,wmuls,B,a*4,b*4,lin.n,bits,accumulate);
-            });
+                           xq8_p,xsc_p,y,y_stride,wmuls,B,a*4,b*4,lin.n,bits,accumulate);
+            }, lim);
             return;
         }
         if (lin.cached_lm8 || bits == 6) {
-            if (bits == 6) shuffle_lm6_x(xq8.data(), xq8.size());
+            if (bits == 6) shuffle_lm6_x(xq8_p, xq8_sz);
             if ((bits == 6 || lin.n == 8192) && (B == 4 || B == 5 || B == 10)) {
                 const int width = B == 4 ? 4 : 5;
                 const int groups = B / width;
                 std::vector<int8_t> x4(size_t(4) * groups * lin.n);
                 std::vector<float> xs4(size_t(4) * groups * nb);
                 for (int g=0; g<groups; ++g)
-                    tile::pack4(xq8.data()+g*width*lin.n, xsc.data()+g*width*nb,
+                    tile::pack4(xq8_p+g*width*lin.n, xsc_p+g*width*nb,
                                 x4.data()+g*4*lin.n, xs4.data()+g*4*nb, lin.n);
                 auto fn = width == 4 ? (bits == 6 ? tile::project<4,true> : tile::project<4,false>)
                                      : (bits == 6 ? tile::project<5,true> : tile::project<5,false>);
@@ -352,7 +359,7 @@ void Qwen4Engine::run_linear_batch(const PackedLinear& lin, const float* x, floa
                         int t = g*width;
                         fn(lin.cached_lm8 ? lin.cached_lm8 : lin.codes, lin.scales_f16, lin.lut_u8,
                            lin.lut_i8_scale, x4.data()+g*4*lin.n, xs4.data()+g*4*nb,
-                           xq8.data()+t*lin.n, xsc.data()+t*nb, y+t*y_stride, y_stride,
+                           xq8_p+t*lin.n, xsc_p+t*nb, y+t*y_stride, y_stride,
                            wmuls ? wmuls+t : nullptr, r0,r1,lin.n,accumulate);
                     }
                 });
@@ -363,13 +370,13 @@ void Qwen4Engine::run_linear_batch(const PackedLinear& lin, const float* x, floa
             pool_.parallel_for(lin.m, (team && team<=3) ? 96 : chunk, [&](int r0, int r1) {
                 dense_sdot(lin.cached_lm8 ? lin.cached_lm8 : lin.codes, lin.scales_f16,
                            bits == 6 ? lin.lut_u8 : nullptr, lin.lut_i8_scale,
-                           xq8.data(), xsc.data(), y, y_stride, wmuls, B, r0, r1, lin.n, accumulate);
+                           xq8_p, xsc_p, y, y_stride, wmuls, B, r0, r1, lin.n, accumulate);
             },team);
             return;
         }
         pool_.parallel_for(lin.m, chunk, [&](int r0, int r1) {
             gemm_lm_sdot_rows_batch(lin.codes, lin.scales_f16, lin.lut_u8, lin.lut_i8_scale,
-                                    xq8.data(), xsc.data(), y, y_stride, wmuls, B, r0, r1, lin.n, bits, accumulate);
+                                    xq8_p, xsc_p, y, y_stride, wmuls, B, r0, r1, lin.n, bits, accumulate);
         });
         return;
     }
@@ -422,8 +429,10 @@ void Qwen4Engine::run_gated_residual_batch(const GatedResidual& hc, const float*
         hc_silu_scale_inplace_neon(low.data(), static_cast<int>(low.size()), inv_c);
         run_linear_batch(hc.up, low.data(), up_out.data(), W, B, false, nullptr);
         if (hc.use_combine && inj_out != nullptr) {
-            std::vector<float> inj_raw(static_cast<size_t>(B) * C);
-            gemm_bf16_rows_batch(hc.block_inject_bf16, hnorm.data(), inj_raw.data(), C, nullptr, B, 0, C, W, false);
+            alignas(64) float inj_stack[64];
+            std::vector<float> inj_heap;
+            float* inj_raw = (B * C <= 64) ? inj_stack : (inj_heap.resize(size_t(B) * C), inj_heap.data());
+            gemm_bf16_rows_batch(hc.block_inject_bf16, hnorm.data(), inj_raw, C, nullptr, B, 0, C, W, false);
             for (int t = 0; t < B; ++t) {
                 for (int c = 0; c < C; ++c) {
                     inj_out[t * 8 + c] = 2.0f * spec_sigmoid(inj_raw[t * C + c] * inv_c);
@@ -656,15 +665,51 @@ void Qwen4Engine::run_gdn_batch(const LayerWeights& L, const float* x_batch, int
                                      out_vh.data(), dv, B, dk);
             for (int t = 0; t < B; ++t) {
                 const float* ov = out_vh.data() + static_cast<size_t>(t) * dv;
+                const float* zh = z_b.data() + static_cast<size_t>(t) * z_dim + h * dv;
+                float* ch = core.data() + static_cast<size_t>(t) * val_dim + h * dv;
+                const float* nw = L.gdn_norm_w.data();
+#ifdef __aarch64__
+                float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+                for (int i = 0; i < dv; i += 8) {
+                    float32x4_t a = vld1q_f32(ov + i), b = vld1q_f32(ov + i + 4);
+                    s0 = vfmaq_f32(s0, a, a); s1 = vfmaq_f32(s1, b, b);
+                }
+                float inv_rms = 1.0f / std::sqrt(vaddvq_f32(vaddq_f32(s0, s1)) / static_cast<float>(dv) + cfg_.rms_norm_eps);
+                const float32x4_t vir = vdupq_n_f32(inv_rms);
+                const float32x4_t vone = vdupq_n_f32(1.f);
+                const float32x4_t vln2i = vdupq_n_f32(1.4426950408889634f);
+                const float32x4_t vln2h = vdupq_n_f32(0.693359375f);
+                const float32x4_t vln2l = vdupq_n_f32(-2.12194440e-4f);
+                const bool use_sig = cfg_.gate_sigmoid;
+                for (int i = 0; i < dv; i += 4) {
+                    float32x4_t zv = vld1q_f32(zh + i);
+                    float32x4_t nx = vmaxq_f32(vminq_f32(vnegq_f32(zv), vdupq_n_f32(88.f)), vdupq_n_f32(-88.f));
+                    float32x4_t n = vrndnq_f32(vmulq_f32(nx, vln2i));
+                    float32x4_t r = vfmsq_f32(vfmsq_f32(nx, n, vln2h), n, vln2l);
+                    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+                    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+                    p = vfmaq_f32(vone, vfmaq_f32(vone, p, r), r);
+                    int32x4_t ni = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+                    float32x4_t denom = vaddq_f32(vone, vmulq_f32(p, vreinterpretq_f32_s32(ni)));
+                    float32x4_t rcp = vrecpeq_f32(denom);
+                    rcp = vmulq_f32(rcp, vrecpsq_f32(denom, rcp));
+                    rcp = vmulq_f32(rcp, vrecpsq_f32(denom, rcp));
+                    float32x4_t g = use_sig ? rcp : vmulq_f32(zv, rcp);
+                    vst1q_f32(ch + i, vmulq_f32(vmulq_f32(vld1q_f32(ov + i), vir), vmulq_f32(vld1q_f32(nw + i), g)));
+                }
+#else
                 float ss = 0.0f;
                 for (int i = 0; i < dv; ++i) ss += ov[i] * ov[i];
                 float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(dv) + cfg_.rms_norm_eps);
-                const float* zh = z_b.data() + static_cast<size_t>(t) * z_dim + h * dv;
-                float* ch = core.data() + static_cast<size_t>(t) * val_dim + h * dv;
                 for (int i = 0; i < dv; ++i) {
                     float g = cfg_.gate_sigmoid ? spec_sigmoid(zh[i]) : spec_silu(zh[i]);
-                    ch[i] = ov[i] * inv_rms * L.gdn_norm_w[i] * g;
+                    ch[i] = ov[i] * inv_rms * nw[i] * g;
                 }
+#endif
             }
         }
     });
@@ -1583,8 +1628,17 @@ void Qwen4Engine::run_moe_batch(const LayerWeights& L, const float* x_batch, int
             if(shared_launched && plan.early(window,dispatch::us(tm_r0,clk::now()),
                               n_inflight,nv,intensity,B))consume_shared(true);
         }
+        int chosen=-1;
+        if(schedule && lanes.tri && shared_launched && !protect_moe_ && draft_slack_>0){
+            int e=lanes.hot_ids[L.layer_idx];
+            if(routes[e].count>0 && routes[e].count<=4){
+                for(int i=0;i<nv;++i)if(views[i].expert_id==e){
+                    chosen=e;std::swap(views[i],views[nv-1]);break;
+                }
+            }
+        }
         flow::execute(pool_,cold_store_.get(),n_inflight,views,nv,routes,tbl,xrev_q8.data(),xrev_sc.data(),
-                      weighted.data(),K_cap,prof_.on && has_cold ? &flow_profile : nullptr,has_cold ? L.layer_idx : 40);
+                      weighted.data(),K_cap,prof_.on && has_cold ? &flow_profile : nullptr,has_cold ? L.layer_idx : 40,chosen);
     } else {
     run_experts_fused(ready_batch);
 
@@ -1679,22 +1733,30 @@ void Qwen4Engine::run_lm_head_batch(const float* x_batch, int B, float* logits_b
     int n_bk = static_cast<int>(head_buckets_.size());
     int limit_bk = (max_bucket >= 0 && max_bucket < n_bk) ? (max_bucket + 1) : n_bk;
 
-    std::vector<float> bucket_out;
-    std::vector<int8_t> xq8(static_cast<size_t>(B) * D);
-    std::vector<float> xsc(static_cast<size_t>(B) * nb);
+    if (limit_bk < n_bk) {
+        std::fill_n(logits_batch, static_cast<size_t>(B) * V, -1e30f);
+    }
+    static thread_local std::vector<float> bucket_out_tls;
+    static thread_local std::vector<int8_t> xq8_tls;
+    static thread_local std::vector<float> xsc_tls;
+    xq8_tls.resize(static_cast<size_t>(B) * D);
+    xsc_tls.resize(static_cast<size_t>(B) * nb);
+    int8_t* xq8_p = xq8_tls.data();
+    float* xsc_p = xsc_tls.data();
     alignas(64) float xr_tmp[2048];
 
     for (int bi = 0; bi < limit_bk; ++bi) {
         const auto& bk = head_buckets_[bi];
-        bucket_out.resize(static_cast<size_t>(B) * bk.m);
+        bucket_out_tls.resize(static_cast<size_t>(B) * bk.m);
+        float* bo_p = bucket_out_tls.data();
         if (bk.fmt == QuantFmt::FP16) {
             pool_.parallel_for(bk.m, 32, [&](int r0, int r1) {
                 if (bk.dense_is_bf16)
                     gemm_bf16_rows_batch(reinterpret_cast<const uint16_t*>(bk.codes), x_batch,
-                                         bucket_out.data(), bk.m, nullptr, B, r0, r1, D, false);
+                                         bo_p, bk.m, nullptr, B, r0, r1, D, false);
                 else
                     gemm_f16_rows_batch(reinterpret_cast<const uint16_t*>(bk.codes), x_batch,
-                                        bucket_out.data(), bk.m, nullptr, B, r0, r1, D, false);
+                                        bo_p, bk.m, nullptr, B, r0, r1, D, false);
             });
         } else {
             int bits = (bk.fmt == QuantFmt::LM8) ? 8 : (bk.fmt == QuantFmt::LM6 ? 6 : (bk.fmt == QuantFmt::LM5 ? 5 : 4));
@@ -1702,16 +1764,16 @@ void Qwen4Engine::run_lm_head_batch(const float* x_batch, int B, float* logits_b
             if (use_sdot_) {
                 for (int t = 0; t < B; ++t) {
                     rht_in_f32(x_batch + static_cast<size_t>(t) * D, bk.s_in, xr_tmp, D);
-                    quantize_x_q8_blk64(xr_tmp, xq8.data() + static_cast<size_t>(t) * D,
-                                        xsc.data() + static_cast<size_t>(t) * nb, D);
+                    quantize_x_q8_blk64(xr_tmp, xq8_p + static_cast<size_t>(t) * D,
+                                        xsc_p + static_cast<size_t>(t) * nb, D);
                 }
                 if (bk.panel) pool_.parallel_for(bk.m/4, 32, [&](int a, int b) {
                     panel_sdot(bk.panel,bk.scales_f16,bk.lut_u8,bk.lut_i8_scale,
-                               xq8.data(),xsc.data(),bucket_out.data(),bk.m,nullptr,B,a*4,b*4,D,5,false);
+                               xq8_p,xsc_p,bo_p,bk.m,nullptr,B,a*4,b*4,D,5,false);
                 });
                 else pool_.parallel_for(bk.m, chunk, [&](int r0, int r1) {
                     gemm_lm_sdot_rows_batch(bk.codes, bk.scales_f16, bk.lut_u8, bk.lut_i8_scale,
-                                            xq8.data(), xsc.data(), bucket_out.data(), bk.m, nullptr,
+                                            xq8_p, xsc_p, bo_p, bk.m, nullptr,
                                             B, r0, r1, D, bits, false);
                 });
             } else {
@@ -1721,14 +1783,14 @@ void Qwen4Engine::run_lm_head_batch(const float* x_batch, int B, float* logits_b
                     pool_.parallel_for(bk.m, chunk, [&](int r0, int r1) {
                         gemv_lm_rows(bk.codes, bk.scales_f16, bk.lut_f32, bk.lut_f16,
                                      scr_rht_.data(), scr_f16_.data(),
-                                     bucket_out.data() + static_cast<size_t>(t) * bk.m,
+                                     bo_p + static_cast<size_t>(t) * bk.m,
                                      r0, r1, D, bits, fast_f16_, false, 1.0f);
                     });
                 }
             }
         }
         for (int t = 0; t < B; ++t) {
-            const float* src = bucket_out.data() + static_cast<size_t>(t) * bk.m;
+            const float* src = bo_p + static_cast<size_t>(t) * bk.m;
             float* dst = logits_batch + static_cast<size_t>(t) * V;
             for (int i = 0; i < bk.m; ++i) dst[bk.rows[i]] = src[i];
         }
@@ -1932,13 +1994,17 @@ void Qwen4Engine::step_batch(const int* token_ids, int B,
             plan.totals.changed+=cap!=max_read_ahead;
             max_read_ahead=cap;
         }
+        // v3: let dispatch::controller keep optimal max_read_ahead & hit rate
         uint64_t start_predictions=cold_store_->predicted, start_hits=cold_store_->predicted_hits;
         static const int use_gate=int(env_float("LAMQ_PRE_GATE",0));
         if (max_read_ahead>0 && use_sdot_ && li>=2 && cfg_.num_experts<=256) {
             int E=cfg_.num_experts;
-            std::vector<float> tmp(B*E);
+            std::vector<float> storage;
+            float* tmp=forecast && lanes.tri?lanes.output_view(li):nullptr;
+            const bool mapped=tmp!=nullptr;
+            if(!tmp){storage.resize(B*E);tmp=storage.data();}
             int nscore=forecast;
-            if(!forecast || !lanes.finish_router(li,tmp.data())){
+            if(!mapped && (!forecast || !lanes.finish_router(li,tmp))){
             hinted=false;
             nscore=B;
             std::vector<float> act(B*H);
@@ -1953,14 +2019,14 @@ void Qwen4Engine::step_batch(const int* token_ids, int B,
                 }
             }
             pool_.parallel_for(E,16,[&](int lo,int hi){
-                gemm_bf16_rows_batch(L.router_bf16,act.data(),tmp.data(),E,nullptr,B,lo,hi,H,false);
+                gemm_bf16_rows_batch(L.router_bf16,act.data(),tmp,E,nullptr,B,lo,hi,H,false);
             });
             }
             forecast=0;
             // Compare candidates on a common scale for long prompt batches.
             // Raw magnitudes vary with the token's residual stream.
             if (nscore>=6 || (hinted && nscore>1)) for(int t=0;t<nscore;++t){
-                float* p=tmp.data()+t*E;
+                float* p=tmp+t*E;
                 float best=*std::max_element(p,p+E);
                 for(int e=0;e<E;++e)p[e]-=best;
             }
@@ -1983,6 +2049,7 @@ void Qwen4Engine::step_batch(const int* token_ids, int B,
             preds.reserve(top);
             for(int k=0;k<top;++k)preds.push_back({ranked[k].second,1.f});
             cold_store_->prefetch(li,preds);
+            if(lanes.tri)lanes.advances+=int(cold_store_->predicted-start_predictions);
             if(schedule && hinted){
                 plan.issue=dispatch::Clock::now();
                 plan.step_offers=int(cold_store_->predicted-start_predictions);
@@ -2014,9 +2081,11 @@ void Qwen4Engine::step_batch(const int* token_ids, int B,
 
         // At layer L the GPU forecasts disk reads for L+1 while the NPU
         // and the CPU execute the two branches of the current feed-forward.
-        if((lanes.mask()&1) && li>=1 && li+1<cfg_.num_hidden_layers && max_read_ahead>0 && (B<=8 || record_verify)){
+        if((lanes.mask()&1) && li>=1 && li+1<cfg_.num_hidden_layers && max_read_ahead>0 && (lanes.tri || B<=8 || record_verify)){
             const auto& following=layers_[li+1];int take=std::min(B,forecast_max);
-            alignas(64) float norm[8192], forecast_input[6*2048];
+            alignas(64) float norm[8192], fallback_input[16*2048];
+            float* forecast_input=lanes.input_view();
+            if(!forecast_input)forecast_input=fallback_input;
             for(int t=0;t<take;t++){
                 qwen4_rms_norm_f32(h_wide.data()+t*W,following.mlp_hc.hc_norm_f32.data(),norm,W,H,cfg_.rms_norm_eps);
                 for(int j=0;j<H;++j)forecast_input[t*H+j]=(norm[j]+norm[j+H])+(norm[j+2*H]+norm[j+3*H]);
@@ -2063,7 +2132,9 @@ void Qwen4Engine::step_batch(const int* token_ids, int B,
             float* dst = logits_out
                          ? (logits_out->resize(static_cast<size_t>(B) * cfg_.vocab_size), logits_out->data())
                          : logits_.data();
-            run_lm_head_batch(h_final.data(), B, dst, -1);
+            static const int turbo_vbk = std::clamp(int(env_float("LAMQ_VERIFY_MAX_BUCKET", 10)), -1, 11);
+            int vbk = (record_verify && draft_slack_ > 0.f) ? turbo_vbk : -1;
+            run_lm_head_batch(h_final.data(), B, dst, vbk);
         }
         if (timing) timing->head_ms = ms(th0, clk::now());
     }
@@ -2227,7 +2298,26 @@ void Qwen4Engine::mtp_step_batch(const float* tok_embs, const float* h_wide_in, 
             if (r1>n) gemm_bf16_rows_batch(mtp_.fc_hid_bf16,hn.data(),wide.data(),H,nullptr,B*C,std::max(n,r0),r1,H,false);
         });
     };
-    if (B==1 && H==2048 && C==4 && std::getenv("LAMQ_MTP_PLUGIN")) {
+    bool npu_hid_ok=false;
+    if (B==1 && H==2048 && C==4 && lanes.tri && lanes.mtp_start(hn.data())) {
+        // Overlap CPU fc_embedding (with 256-entry cache!) while NPU runs exact DFP16 fc_hidden!
+        static thread_local std::vector<float> e_in(256*2048), e_out(256*2048);
+        static thread_local std::vector<uint8_t> e_val(256, 0);
+        uint32_t k4[4]; std::memcpy(k4, en.data(), 16);
+        int eslot = int((k4[0]^(k4[1]>>8)^(k4[2]>>16)^k4[3]) & 255);
+        if (e_val[eslot] && std::memcmp(e_in.data()+size_t(eslot)*H, en.data(), size_t(H)*4)==0) {
+            std::memcpy(fc_e.data(), e_out.data()+size_t(eslot)*H, size_t(H)*4);
+        } else {
+            pool_.parallel_for(H, 64, [&](int r0, int r1){
+                gemm_bf16_rows_batch(mtp_.fc_emb_bf16, en.data(), fc_e.data(), H, nullptr, 1, r0, r1, H, false);
+            });
+            std::memcpy(e_in.data()+size_t(eslot)*H, en.data(), size_t(H)*4);
+            std::memcpy(e_out.data()+size_t(eslot)*H, fc_e.data(), size_t(H)*4);
+            e_val[eslot] = 1;
+        }
+        npu_hid_ok = lanes.mtp_wait(wide.data());
+        if (!npu_hid_ok) split_fc(2048, 0);
+    } else if (B==1 && H==2048 && C==4 && std::getenv("LAMQ_MTP_PLUGIN")) {
         auto& f=active_fusion(mtp_.fc_emb_bf16);
         f.project(en.data(),hn.data(),fc_e.data(),wide.data(),split_fc);
     } else split_fc(0,0);
@@ -2493,19 +2583,27 @@ std::vector<int> Qwen4Engine::speculative_round(int next_id, int draft_steps, in
         // Forecast the useful depth from the actual margin sequence.
         // A clear suffix can justify the extra two rows, even if its first
         // token was ambiguous. Uncertain continuations stay short.
-        if(extend && s>=3 && (!relaxed_mode || (margins[0]>=4.f && margins[1]>=3.f && margins[2]>=3.f))){
+        const bool turbo_el = (slack >= 3.5f);
+        const bool pass_s3 = turbo_el ? (margins[0]>=2.0f && margins[1]>=1.4f && margins[2]>=1.4f)
+                                      : (margins[0]>=4.f && margins[1]>=3.f && margins[2]>=3.f);
+        if(extend && s>=3 && (!relaxed_mode || pass_s3)){
             float recent=std::min(margins[s],margins[s-1]);
             float sum=margins[s-2]+margins[s-1]+margins[s];
-            bool confident=slack>0 ? (recent>=1.6f && sum>=7.f) : (recent>=2.65f && sum>=11.f);
+            bool confident=turbo_el ? (recent>=1.1f && sum>=5.5f)
+                         : slack>0  ? (recent>=1.6f && sum>=7.f)
+                                    : (recent>=2.65f && sum>=11.f);
             if(!confident){draft_steps=s+1;break;}
-            if(s==4 && recent>=3.5f && sum>=13.f)draft_steps=std::min(7,capacity);
+            if(s==4 && (turbo_el ? (recent>=2.0f && sum>=8.5f) : (recent>=3.5f && sum>=13.f)))
+                draft_steps=std::min(7,capacity);
+            if(s==6 && turbo_el && recent>=3.0f && sum>=11.5f)
+                draft_steps=std::min(8,capacity);
             continue;
         }
-        const float floor=slack>=3.5f ? (s==0 ? 0.52f : s>=3 ? 1.5f : 0.4f) :
+        const float floor=turbo_el ? (s==0 ? 0.45f : s>=3 ? 1.15f : 0.35f) :
                           slack>0.f ? min_fast+(s>=3 ? 0.85f : 0.f)
                                     : (s==0 ? strict_min : strict_extra);
         if(margins[s]<floor || (s>=2 && slack<=0 && margins[0]<2.5f) ||
-           (s==3 && (margins[0]<4.f || margins[1]<3.f || margins[2]<3.f))){
+           (s==3 && !pass_s3)){
             draft_steps=s+1;
             break;
         }
@@ -2678,6 +2776,9 @@ std::vector<int> Qwen4Engine::speculative_round(int next_id, int draft_steps, in
         std::fprintf(stderr, " relaxed=%d head=%.1f dense=%.1f\n", n_relaxed, st.verify_timing.head_ms, st.verify_timing.attn_hc_ms);
     }
 
+    if(lanes.tri && std::getenv("LAMQ_MEASURE_ROUNDS"))
+        std::fprintf(stderr,"TRI rows=%d draft=%d hot=%d hot_cpu=%d draft_cpu=%d ahead=%d\n",
+           lanes.full_rows,lanes.mtp_runs,lanes.hot_runs,lanes.hot_back,lanes.mtp_back,lanes.advances);
     if(dispatch::enabled())dispatch::controller.totals.trace();
     if (stats) *stats = st;
     return accepted;

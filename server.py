@@ -426,7 +426,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="ctrl">
           <label>单次最大生成 Tokens</label>
-          <input type="number" id="cfgMaxTok" min="16" max="6144" step="64" value="6144" />
+          <input type="number" id="cfgMaxTok" min="16" max="32768" step="64" value="16384" />
         </div>
       </div>
       <div class="ctrl-actions">
@@ -703,7 +703,7 @@ async function sendChat() {
         messages: [...history, userMessage],
         reasoning_effort: effort,
         stream: true,
-        max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10) || 6144,
+        max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10) || 16384,
       }),
     });
     if (!resp.ok) {
@@ -1000,7 +1000,7 @@ class LamqRuntime:
         self._stop_daemon()
         cmd = self._build_daemon_cmd()
         env = dict(os.environ)
-        for key in ("LAMQ_MTP_PLUGIN","LAMQ_MTP_NET","LAMQ_GR","LAMQ_NR","LAMQ_Z_DIR","LAMQ_PLAN","LAMQ_PLAN_MASK","LAMQ_PLAN_AUDIT","LAMQ_WIDE","LAMQ_ELASTIC","LAMQ_DRAFT_BLOCKS","LAMQ_TRUNK","LAMQ_PACK_MB","LAMQ_HISTORY","LAMQ_SHARE_FROM","LAMQ_ASYNC_GATE"):
+        for key in ("LAMQ_MTP_PLUGIN","LAMQ_MTP_NET","LAMQ_GR","LAMQ_NR","LAMQ_Z_DIR","LAMQ_PLAN","LAMQ_PLAN_MASK","LAMQ_PLAN_AUDIT","LAMQ_WIDE","LAMQ_ELASTIC","LAMQ_DRAFT_BLOCKS","LAMQ_TRUNK","LAMQ_PACK_MB","LAMQ_HISTORY","LAMQ_SHARE_FROM","LAMQ_ASYNC_GATE","LAMQ_TRI","LAMQ_COVERAGE_OFFSET","LAMQ_VERIFY_MAX_BUCKET"):
             env.pop(key, None)
         quad = os.path.join(LANES_DIR, "quad")
         if os.path.isdir(quad):
@@ -1014,12 +1014,19 @@ class LamqRuntime:
             env.update(LAMQ_PLAN=LANES_DIR, LAMQ_PLAN_MASK="1" if strict else "3",
                        LAMQ_WIDE="1" if not strict else "0", LAMQ_PACK_MB="64",
                        LAMQ_DRAFT_BLOCKS="160" if strict else "184", LAMQ_ELASTIC="1",
-                       LAMQ_HISTORY="7" if strict else "15", LAMQ_SHARE_FROM="16" if strict else "3",
+                       LAMQ_HISTORY="7" if strict else "15", LAMQ_SHARE_FROM="16" if strict else "2",
+                       LAMQ_COVERAGE_OFFSET="0" if strict else "-0.04",
+                       LAMQ_VERIFY_MAX_BUCKET="-1" if strict else "10",
                        LAMQ_ASYNC_GATE="0" if strict else "1")
+            env["MALLOC_MMAP_THRESHOLD_"] = "16777216"
+            env["MALLOC_TRIM_THRESHOLD_"] = "-1"
             # Only the validated turbo pipeline defaults to unified dispatch.
             # Explicit service-level overrides remain available for A/B checks.
             if not strict:
                 env.setdefault("LAMQ_UNIFIED", "1")
+                if os.path.isdir(os.path.join(LANES_DIR, "i8")):
+                    env["LAMQ_TRI"] = "1"
+                # LAMQ_TRUNK disabled: A/B measured +20ms/rnd DDR regression & 7.6x more majflt
             target = "npu" if strict else "cpu"
         if target in ("npu", "fusion") and target in available and self.cfg.get("mtp_dir"):
             env.update(LAMQ_MTP_PLUGIN=os.path.join(ACCEL_DIR, "libmtp_fusion.so"),
@@ -1153,7 +1160,7 @@ class LamqRuntime:
                     self.cfg["threads"] = v
                     need_restart = True
             if "max_tokens" in patch:
-                self.cfg["max_tokens"] = max(1, min(6144, int(patch["max_tokens"])))
+                self.cfg["max_tokens"] = max(1, min(32768, int(patch["max_tokens"])))
 
             if need_restart or self.proc is None or self.proc.poll() is not None:
                 self._start_daemon()
@@ -1327,7 +1334,7 @@ def make_handler(rt: LamqRuntime):
                     raise ValueError("invalid message")
                 effort = reasoning_effort(data)
                 max_tok = int(data.get("max_tokens", rt.cfg["max_tokens"]))
-                max_tok = max(1, min(6144, max_tok))
+                max_tok = max(1, min(32768, max_tok))
                 messages = list(data.get("messages", []))
                 prompt_ids = rt.build_prompt_ids(messages, effort)
                 max_seq = int(rt.cfg.get("max_seq", 65536))
@@ -1354,6 +1361,7 @@ def make_handler(rt: LamqRuntime):
 
             stream_started = False
             client_disconnected = False
+            live_f = None
             try:
                 rt.ensure_daemon()
                 p = rt.proc
@@ -1368,10 +1376,19 @@ def make_handler(rt: LamqRuntime):
                 stats = {"reasoning_effort": effort, "profile": profile_name(rt.cfg), "draft_slack": rt.cfg.get("draft_slack", 0)}
                 reply = ReplyDecoder(rt, effort)
                 saw_eos = False
+                log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+                live_field = None
+                try:
+                    os.makedirs(log_dir, exist_ok=True)
+                    live_f = open(os.path.join(log_dir, "live_stream.txt"), "w", encoding="utf-8", buffering=1)
+                    last_u = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
+                    live_f.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} | {req_id} | profile={stats['profile']} effort={effort} max_tok={max_tok} prompt_tok={len(prompt_ids)} ===\n[USER] {last_u}\n")
+                except Exception:
+                    live_f = None
 
                 def emit_token(tid):
                     nonlocal first_text_at, first_chunk_tokens, last_text_at, max_gap
-                    nonlocal first_reasoning_at, client_disconnected
+                    nonlocal first_reasoning_at, client_disconnected, live_field
                     field, piece = reply.feed(tid)
                     if not piece:
                         return
@@ -1385,6 +1402,14 @@ def make_handler(rt: LamqRuntime):
                         last_text_at = now
                     elif first_reasoning_at is None:
                         first_reasoning_at = now
+                    if live_f is not None:
+                        try:
+                            if field != live_field:
+                                live_f.write(f"\n[{'THINK' if field == 'reasoning_content' else 'ANSWER'}]\n")
+                                live_field = field
+                            live_f.write(piece)
+                        except Exception:
+                            pass
                     if stream and not client_disconnected:
                         try:
                             write_sse({
@@ -1524,6 +1549,32 @@ def make_handler(rt: LamqRuntime):
 
                 finish_reason = "stop" if saw_eos or stats["cancelled"] else "length"
                 message = reply.message()
+                try:
+                    if live_f is not None:
+                        live_f.write(f"\n\n{stats.get('log_line', '')}\n")
+                        live_f.close()
+                        live_f = None
+                    last_u = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
+                    rec = {
+                        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "req_id": req_id,
+                        "finish_reason": finish_reason,
+                        "profile": stats.get("profile"),
+                        "effort": effort,
+                        "max_tokens": max_tok,
+                        "prompt_tokens": len(prompt_ids),
+                        "user_prompt": last_u,
+                        "reasoning_content": message.get("reasoning_content", ""),
+                        "content": message.get("content", ""),
+                        "stats": stats,
+                        "accel": dict(rt.last_hw),
+                    }
+                    with open(os.path.join(log_dir, "chat_history.jsonl"), "a", encoding="utf-8") as hf:
+                        hf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    if stats.get("log_line"):
+                        print(f"[lamq-web] {stats['log_line']}", flush=True)
+                except Exception:
+                    pass
                 if message["content"] and not reply.thinking and not stats["cancelled"]:
                     # Reproduce the exact assistant prefix, including the original
                     # boundary ID. Two identical answers may have different traces.
@@ -1564,6 +1615,11 @@ def make_handler(rt: LamqRuntime):
                     except OSError:
                         pass
             finally:
+                if live_f is not None:
+                    try:
+                        live_f.close()
+                    except Exception:
+                        pass
                 rt.busy = False
                 rt.lock.release()
 
@@ -1588,7 +1644,7 @@ def main():
     ap.add_argument("--kv-swap-path", default="/mnt/optane/lamq_kv_swap.bin")
     ap.add_argument("--cold-cache-mb", type=int, default=384)
     ap.add_argument("--threads", type=int, default=7)
-    ap.add_argument("--max-tokens", type=int, default=6144)
+    ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--speed-profile", choices=("turbo", "quality", "custom"))
     args = ap.parse_args()
     if not args.speed_profile:

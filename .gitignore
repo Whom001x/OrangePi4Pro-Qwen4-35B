@@ -33,6 +33,7 @@ opi.py
 /models/
 /sharedinput/
 /results/
+/logs/
 /.cache/
 .lamq-*/
 startup_profile.txt

@@ -24,14 +24,17 @@ The LM8 cache holds row-quantized values. The panel cache lays out matrices for 
 
 ## Device plugins
 
-- [lanes.cpp](../lanes.cpp) uses PowerVR OpenCL to predict cold experts for the next layer. Predictions drive prefetch only. The model still computes the actual routing decisions. VIPLite can run the shared expert’s gate and up projections.
+- [lanes.cpp](../lanes.cpp) (`make lanes`) uses PowerVR OpenCL to predict cold experts for the next layer. Predictions drive prefetch only. The model still computes the actual routing decisions. VIPLite runs the shared expert's gate and up projections using DFP16 `sharednets`/`wide` graphs.
+- [tri.cpp](../tri.cpp) (`make tri`) is the unified 3-chip runtime: it pins async PowerVR GPU router forecasting and VIP9000 NPU execution (40× INT8 shared + 40× INT8 top-hot experts + exact DFP16 MTP `hidden2048.nb`) to `cpu0` with lock-free atomic harvest (`tri_ready`) so Cortex-A76 threads never block. `server.py` enables `LAMQ_TRI=1` automatically when `build/lanes/i8` is present.
 - [fuse_mtp.cpp](fuse_mtp.cpp) provides the draft layer projection interface. The main model verifies the resulting candidate tokens.
 - [mknbg.c](mknbg.c) builds NBG graphs in a matching OpenVX development environment. Device and SDK versions affect graph compatibility.
 
 You will need `CL/cl.h`, `vip_lite.h`, OpenSSL development files, and compatible PVROCL, NBGlinker and VIPhal libraries. The [Makefile](../Makefile) looks for vendor libraries in `build/lanes/vnd/usr/lib` and `build/accel/vnd/usr/lib`. Use `CPPFLAGS` for additional header paths. The repository excludes SDKs, device libraries, compiled graphs and derived weights.
 
 ```sh
-make lanes
+make lanes      # Standard DFP16 sharednets/wide plugin
+# Or build the unified 3-chip plugin when build/lanes/i8 is available:
+make tri
 make mtp-plugin
 python3 accelerator/extract_shared.py "$MODEL" sharedinput
 ```

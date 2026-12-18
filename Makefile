@@ -45,12 +45,17 @@ build/liblamq_opi.so: build/lamq_kernels.o build/lamq_capi.o
 	$(CXX) -shared $(CXXFLAGS) $^ -o $@ -pthread
 
 # Keep device-specific weights, OpenCL runtime and compiled NPU networks.
-.PHONY: lanes clean
+.PHONY: lanes tri clean
 lanes: build/lanes/lanes.so
 build/lanes/lanes.so: lanes.cpp | build
 	mkdir -p build/lanes
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fPIC -I. -shared $< -Lbuild/lanes/vnd/usr/lib -lPVROCL -lNBGlinker -lVIPhal -lcrypto -Wl,-rpath,'$$ORIGIN/vnd/usr/lib',--disable-new-dtags -o $@.new
 	mv $@.new $@
+
+tri: tri.cpp | build
+	mkdir -p build/lanes
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fPIC -I. -shared $< -Lbuild/lanes/vnd/usr/lib -lPVROCL -lNBGlinker -lVIPhal -lcrypto -Wl,-rpath,'$$ORIGIN/vnd/usr/lib',--disable-new-dtags -o build/lanes/lanes.so.new
+	mv build/lanes/lanes.so.new build/lanes/lanes.so
 
 clean:
 	rm -f build/*.d build/*.o build/lamq_opi build/liblamq_opi.so build/pack_panel.so build/check_* build/replay

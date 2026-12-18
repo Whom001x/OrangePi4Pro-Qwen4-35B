@@ -1,8 +1,8 @@
 **简体中文** · [English](README.en.md)
 
-# 4 GB 内存 + 16 GB 傲腾跑 35B，实测接近 4 token/s
+# 4 GB 内存 + 16 GB 傲腾跑 35B，三芯协同实测 5.21 token/s
 
-![Orange Pi 4 Pro 上运行 Qwen4-35B-A3B，4 GB 内存和 16 GB Intel 傲腾，Turbo 三轮对话实测 3.95 token/s](docs/orange-pi.svg)
+![Orange Pi 4 Pro 上运行 Qwen4-35B-A3B，4 GB 内存和 16 GB Intel 傲腾，Turbo 三轮对话实测 5.21 token/s](docs/orange-pi.svg)
 
 <p align="center">
   <a href="docs/voice.md">离线语音</a> ·
@@ -19,7 +19,11 @@
 一块 **4 GB 的香橙派 4 Pro**，搭配 **16 GB Intel 傲腾 NVMe** 和一张 SD 卡，离线运行 **Qwen4-35B-A3B**。常用专家留在内存里，冷专家按需从傲腾读入。推理全在香橙派上完成，支持浏览器、命令行和流式 API。
 
 > [!IMPORTANT]
-> **硬件还没跑满，欢迎大佬一起优化！** 一组三轮中文对话实测 **3.95 token/s**，用的是允许精度损失的 Turbo 档，思考关闭。严格档另一次测到 **3.16 token/s**。严格档 4、Turbo 档 8 token/s 都还是目标。
+> **最新实测（三芯统一协同 + ARM NEON 算子升级 + 512 MiB 冷缓存）：**
+> - **Turbo 档（思考关）**：三轮中文对话 **4.85 / 5.28 / 5.49 token/s（均速 5.21 token/s）**；Python LRU 代码 **4.98 token/s**（5/5 单测通过）；算术 **4.48 token/s**（结果精确）。
+> - **严格 `quality` 档（思考关，无剪枝/无 INT8 近似）**：**4.12–4.61 token/s**（草稿接受率 85%–94%，5/5 代码单测通过），已超过此前设定的 4 token/s 目标。
+> - **思考模式（`low` / `high`）**：**3.85–4.30 token/s**（922 token 手写 LRU 通过 3/3 单测），单次输出上限默认 **16,384**（最高可调 **32,768**），并自动写入 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
+> - **硬件带宽定位**：单轮硬件耗时从 **908 ms 降至 776–809 ms**；冷 80× HC 实测 DRAM 吞吐达 **8.18 GB/s**（约全志 A733 共享 LPDDR 8.5 GB/s 上限的 **96%**）。由于 CPU/GPU/NPU 共享内存总线，单纯继续向 NPU 卸载大尺寸 DFP16 稠密图实测会触发总线放大与缺页回退（如 30 层 `LAMQ_TRUNK` 反而使 `dense_ms +20 ms/轮`），故默认关闭。
 
 ## 思考模式
 
@@ -83,18 +87,20 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 
 复现时可用支持直接 I/O 的其他本地 NVMe。上面的速度只对应实测设备。`9.20 GB` 只统计冷专家文件，完整模型和缓存另需存储空间。
 
-## 还有哪些地方能提速
+## 优化进展与硬件瓶颈实测
 
-早期一次独立采样里，**GPU 平均忙碌约 8.9%**，**NPU 按周期折算的执行时间约占 2.5%**。这两项来自不同计数器，与上面的三轮测速分开采集。把更多任务交给加速器后，同组对照只从 3.84 变到 3.85 token/s。内存带宽是否饱和仍需实测。[看采样口径](bench/README.md#硬件采样)
+在初始版本（`reference.json`，Turbo 3.95 / 严格档 3.16 token/s）基础上，当前代码合入了以下全栈优化：
 
-| 方向 | 现在怎么跑 | 可以从哪里动手 |
+| 方向 | 已落地优化 | 实测效果 |
 | --- | --- | --- |
-| CPU 与内存 | ARM NEON 读取低比特权重，解包后做点积 | [让多个位置复用同一次权重读取](src/sdot_tile.hpp) |
-| GPU 与 NPU | GPU 预测下一层要读的专家，NPU 分担共享专家投影 | [减少跨设备同步，检查预取是否赶得上计算](lanes.cpp) |
-| 傲腾 NVMe | 用 io_uring 读冷专家，先算已就绪的专家 | [减少关键路径上的等待](src/flow.hpp) |
-| 多 token 预测 | MTP 先给出草稿，主模型批量验证 | [比较多接受一个 token 要多读多少专家](src/qwen4_spec.cpp) |
+| **三芯统一协同** | [tri.cpp](tri.cpp) + [src/lanes.hpp](src/lanes.hpp) + [src/flow.hpp](src/flow.hpp)：GPU 路由预测与 NPU（40× 共享专家 + 40× 最热专家 + 精确 DFP16 MTP）统一驻留 `cpu0` 异步线程，原子无阻塞回收，A76 零阻塞；CPU 同步计算 256-entry 缓存的 `fc_embedding` | 单轮硬件耗时 `908 ms → 776–809 ms`；Draft `90 → 70–74 ms` |
+| **ARM NEON 算子** | [src/sdot_pairs.hpp](src/sdot_pairs.hpp) / [src/directdot.hpp](src/directdot.hpp) 双累加器 2-row RTR2/RTR3 MoE 核；[src/panel.hpp](src/panel.hpp) / [src/panel.cpp](src/panel.cpp) / [src/splitdot.hpp](src/splitdot.hpp) LM5/LM6/LM8 预取与分流；[src/lamq_kernels.cpp](src/lamq_kernels.cpp) 流水线 NEON 倒数与 A76 尾块保留 | MoE `400 → 325–350 ms`，Dense `325 → 305–313 ms`（比特级等价） |
+| **带宽与内存预算** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 冷 DDR 4 线程上限（8.18 GB/s 峰值）、零 malloc TLS 缓冲、Turbo 验证跳过尾部 Bucket 11（释放 149 MiB 给 `--cold-cache-mb 512`）、放宽 Turbo 弹性草稿上限至 7–8 token/轮 | Head `54 → 31 ms`；Turbo 三轮均速 **5.21 token/s**，严格档 **4.12–4.61 token/s** |
+| **服务与日志** | [server.py](server.py) 默认 `max_tokens=16384`（最高 32,768），`MALLOC_MMAP_THRESHOLD_=16 MiB`，自动记录 `logs/live_stream.txt` 与 `logs/chat_history.jsonl` | 长思考与多轮输出可完整留档复盘 |
 
-**欢迎带着实测来挑战这组数字。** 同一套题跑一遍改动前后，贴上生成速度、首段等待和完整回答，方便大家一起看速度和质量。
+早期一次独立采样曾观察到 GPU 8.9%、NPU 2.5% 的低表观占用，但进一步实测表明全志 A733 的真正瓶颈在 **8.5 GB/s 共享 LPDDR 总线**（冷 80× HC 已测到 **8.18 GB/s ≈ 96%**）与 **PCIe 3.0 ×1 傲腾约 629 MB/s** 链路。后续若要继续突破 6–8 token/s，主要方向是更高算术强度的权重压缩、进一步提高 MTP 单轮接受长度，或在更大带宽平台上运行。[看历史采样与负结果对照](bench/README.md#硬件采样)
+
+**欢迎带着实测继续挑战这组数字。** 同一套题跑一遍改动前后，贴上生成速度、首段等待和完整回答，方便大家一起看速度和质量。
 
 [提想法或发实测](https://github.com/Whom001x/OrangePi4Pro-Qwen4-35B/issues/new) · [提交 PR 前看这里](CONTRIBUTING.md)
 

@@ -267,22 +267,24 @@ void HeteroThreadPool::drain_chunks(int tid) {
         prof_stats_[tid].compute_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now()-begin).count();
         return;
     }
-    const int min_c = (base_c <= 2) ? 1 : (is_big ? 4 : 2);
+    const int min_c = (base_c <= 2) ? 1 : (is_big ? 4 : 1);
     const int max_c = is_big ? base_c : std::max(min_c, (base_c / 3) & ~1);
-    const int tail_thresh = tot >> 2;
+    const int tail_thresh = tot / 3;
+    const int big_reserve = (!is_big && tot >= 24) ? std::min(4, std::max(2, base_c / 4)) : 0;
 
     auto claim = [&](int& r0, int& r1) -> bool {
         int cur = next_item_.load(std::memory_order_relaxed);
         while (cur < tot) {
             int rem = tot - cur;
+            if (big_reserve && rem <= big_reserve) return false;
             int c;
             if (rem > tail_thresh) {
                 c = max_c;
             } else {
-                // Asymmetric Guided decay: A76 (weight ~3) takes 3x larger tail than A55 (weight 1)
-                int guided = is_big ? ((rem * 3) >> 4) : (rem >> 4);
+                int guided = is_big ? ((rem * 3) >> 4) : (rem >> 5);
                 if (guided >= 4) guided &= ~1;
                 c = std::max(min_c, std::min(max_c, guided));
+                if (big_reserve && rem - c < big_reserve) c = std::max(1, rem - big_reserve);
             }
             int nxt = std::min(tot, cur + c);
             if (next_item_.compare_exchange_weak(cur, nxt, std::memory_order_relaxed, std::memory_order_relaxed)) {
@@ -1617,7 +1619,7 @@ void gemm_rtr_sdot_rows_batch(
                 x_rev_q8_ptrs,x_rev_scale_ptrs,y_ptrs,weight_muls,B,r0,r1,n,accumulate);
             return;
         }
-        if (fmt==QuantFmt::RTR3 && pair_rtr3 && g_is_big_core && B>=4) {
+        if (fmt==QuantFmt::RTR3 && pair_rtr3 && g_is_big_core && B>=2) {
             stream::run<3>(codes,scales_f16,pair_rtr3,lut_scale,
                 x_rev_q8_ptrs,x_rev_scale_ptrs,y_ptrs,weight_muls,B,r0,r1,n,accumulate);
             return;
@@ -2448,6 +2450,15 @@ static inline float32x4_t fast_exp_f32x4(float32x4_t x) {
 }
 #endif
 
+#ifdef __aarch64__
+static inline float32x4_t fast_rcp_f32x4(float32x4_t d) {
+    float32x4_t r = vrecpeq_f32(d);
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    return r;
+}
+#endif
+
 void hc_silu_scale_inplace_neon(float* x, int n, float scale) {
 #ifdef __aarch64__
     const float32x4_t vsc = vdupq_n_f32(scale);
@@ -2456,7 +2467,7 @@ void hc_silu_scale_inplace_neon(float* x, int n, float scale) {
     for (; i + 4 <= n; i += 4) {
         float32x4_t v = vmulq_f32(vld1q_f32(x + i), vsc);
         float32x4_t denom = vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(v)));
-        vst1q_f32(x + i, vdivq_f32(v, denom));
+        vst1q_f32(x + i, vmulq_f32(v, fast_rcp_f32x4(denom)));
     }
     for (; i < n; ++i) {
         float v = x[i] * scale;
@@ -2482,10 +2493,14 @@ void hc_gated_mix_neon(const float* hnorm, const float* up, float* mixed_out, in
         const float* h3 = hnorm + 3 * H; const float* u3 = up + 3 * H;
         int i = 0;
         for (; i + 4 <= H; i += 4) {
-            float32x4_t s0 = vdivq_f32(vone, vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u0 + i)))));
-            float32x4_t s1 = vdivq_f32(vone, vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u1 + i)))));
-            float32x4_t s2 = vdivq_f32(vone, vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u2 + i)))));
-            float32x4_t s3 = vdivq_f32(vone, vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u3 + i)))));
+            float32x4_t d0 = vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u0 + i))));
+            float32x4_t d1 = vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u1 + i))));
+            float32x4_t d2 = vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u2 + i))));
+            float32x4_t d3 = vaddq_f32(vone, fast_exp_f32x4(vnegq_f32(vld1q_f32(u3 + i))));
+            float32x4_t s0 = fast_rcp_f32x4(d0);
+            float32x4_t s1 = fast_rcp_f32x4(d1);
+            float32x4_t s2 = fast_rcp_f32x4(d2);
+            float32x4_t s3 = fast_rcp_f32x4(d3);
             float32x4_t acc = vmulq_f32(vld1q_f32(h0 + i), s0);
             acc = vfmaq_f32(acc, vld1q_f32(h1 + i), s1);
             acc = vfmaq_f32(acc, vld1q_f32(h2 + i), s2);

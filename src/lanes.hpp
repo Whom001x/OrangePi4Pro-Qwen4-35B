@@ -39,6 +39,55 @@ class LaneRuntime {
     using clk=std::chrono::steady_clock;
 public:
     LaneCounters calls;
+    using Map=float*(*)(void*,int);
+    using Ready=int(*)(void*,int);
+    Map mapped=nullptr;
+    Ready ready_fn=nullptr;
+    bool tri=false;
+    int hot_ids[40]{};
+    int mtp_runs=0,hot_runs=0,hot_back=0,mtp_back=0,full_rows=0,advances=0;
+    template<class Layers> void bind_tri(const Layers& layers,const uint16_t* hidden,const uint16_t* embedding){
+        if(!lib || !context || status!=3)return;
+        using Bind=int(*)(void*,const uint16_t*,const uint16_t*,int*);
+        auto bind=(Bind)dlsym(lib,"tri_bind");
+        mapped=(Map)dlsym(lib,"tri_map");
+        ready_fn=(Ready)dlsym(lib,"tri_ready");
+        if(!bind || !mapped || bind(context,hidden,embedding,hot_ids))return;
+        for(int i=0;i<40;++i){
+            const auto& l=layers[i];int e=hot_ids[i];
+            if(e<0||e>=256||l.gu_hot_slot[e]<0)return;
+            int id=l.gu_fmt_ids[e];
+            const auto& slab=l.gu_slabs.at(id);
+            auto data=slab.codes+size_t(l.gu_hot_slot[e])*slab.codes_stride_u32;
+            if(run(context,9,i,id+1,data,nullptr,nullptr))return;
+        }
+        tri=true;fprintf(stderr,"[tri] validated all hot layers and MTP BF16 source\n");
+    }
+    bool mtp_start(const float* h){return tri && status==3 && !run(context,10,0,4,h,nullptr,nullptr);}
+    bool mtp_wait(float* dst){if(!run(context,11,0,4,nullptr,nullptr,dst)){++mtp_runs;return true;}++mtp_back;return false;}
+    bool predict(const float* h,const float* e,float* dst){
+        if(!tri||status!=3)return false;
+        if(run(context,8,0,1,h,e,dst)){++mtp_back;return false;}
+        ++mtp_runs;return true;
+    }
+    bool post_hot(int i,int B,const int8_t* x,const float* sc){
+        return tri && status==3 && B>0 && B<=4 && !run(context,6,i,B,x,sc,nullptr);
+    }
+    bool hot_ready() const {return tri && ready_fn && ready_fn(context,1)!=0;}
+    bool get_hot(int i,int B,float* y){
+        if(run(context,7,i,B,nullptr,nullptr,y)){++hot_back;return false;}
+        ++hot_runs;return true;
+    }
+    float* input_view(){return tri && (status&1)?mapped(context,0):nullptr;}
+    float* output_view(int i){
+        if(!tri || forecast_layer!=i)return nullptr;
+        int n=forecast_count;
+        forecast_layer=-1;
+        const auto t=clk::now();float* v=mapped(context,n);
+        calls.wait_router+=std::chrono::duration<double,std::milli>(clk::now()-t).count();
+        if(!v){status&=~1;++calls.fallback;return nullptr;}
+        full_rows+=n;++calls.router;return v;
+    }
     bool trunk_active() const {return use_trunk && (status&2);}
     bool start_slice(int layer,const int8_t* q,const float* sc,int B) {
         if(!trunk_active() || gate_layer>=0 || B<1 || B>8)return false;
@@ -84,6 +133,7 @@ public:
     // Release networks and the queue while the vendor runtime is alive.
     // Some OpenCL drivers install exit handlers on their first submission.
     void shutdown() noexcept {
+        tri=false;mapped=nullptr;ready_fn=nullptr;
         if(context){destroy(context);context=nullptr;}
         if(lib){dlclose(lib);lib=nullptr;}
         run=nullptr; destroy=nullptr; status=0;use_trunk=false;
@@ -115,7 +165,9 @@ public:
         const char* w=std::getenv("LAMQ_WIDE");
         bool wide=w && std::atoi(w) && dlsym(lib,"plan_wide") && !access((loc+"/wide/manifest").c_str(),R_OK);
         gate_width=native_width=wide ? 8 : 6;
-        context=op((loc+(wide?"/wide":"/sharednets")).c_str(),router,g,u,&flags);
+        bool compact=std::getenv("LAMQ_TRI") && dlsym(lib,"tri_bind");
+        if(compact)gate_width=native_width=8;
+        context=op((loc+(compact?"/i8":wide?"/wide":"/sharednets")).c_str(),router,g,u,&flags);
         if(context && (flags&2)){
             using Limit=int(*)(void*);
             auto limit=(Limit)dlsym(lib,"plan_gate_limit");
@@ -137,7 +189,7 @@ public:
         fprintf(stderr,"[plan] activated mask=%d\n",status);
     }
     bool start_router(int i,const float* in,int B){
-        if(!(status&1)||i<2||i>=40||B<1||B>6||forecast_layer>=0)return false;
+        if(!(status&1)||i<2||i>=40||B<1||B>(tri?16:6)||forecast_layer>=0)return false;
         if(run(context,0,i,B,in,nullptr,nullptr)){status&=~1;++calls.fallback;return false;}
         forecast_layer=i;forecast_count=B;return true;
     }

@@ -19,7 +19,8 @@ __attribute__((noinline)) void kernel(const uint8_t* __restrict codes,const uint
         for(int b=0;b<nb;b++){
             int32x4_t acc[streams][B];
             for(auto& s:acc)for(auto& a:s)a=vdupq_n_s32(0);
-            if (b+3<nb)__builtin_prefetch(p+3*Bits*32,0,0);
+            constexpr int pf = (Bits==8) ? 4 : 3;
+            if (b+pf<nb)__builtin_prefetch(p+pf*Bits*32,0,0);
             #pragma GCC unroll 4
             for(int k=0;k<64;k+=16) {
                 int8x16x4_t w;

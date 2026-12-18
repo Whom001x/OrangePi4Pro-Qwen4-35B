@@ -21,14 +21,17 @@ LM8 缓存保留按行量化值，panel 缓存改变矩阵布局以便 ARM 点�
 
 ## 板端插件
 
-- `lanes.cpp` 通过 PowerVR OpenCL 预测下一层可能需要的冷专家，结果仅用来预读。真实路由由模型计算。共享专家的门控和上投影可由 VIPLite 执行。
+- `lanes.cpp` 通过 PowerVR OpenCL 预测下一层可能需要的冷专家，结果仅用来预读。真实路由由模型计算。共享专家的门控和上投影可由 VIPLite 执行（匹配 `sharednets` / `wide` 的 DFP16 图）。
+- `tri.cpp`（`make tri`）是统一三芯协同插件：将 PowerVR GPU 路由预测与 VIP9000 NPU（40× INT8 共享专家 + 40× INT8 最热专家 + 精确 DFP16 MTP `hidden2048.nb`）统一封装在 `cpu0` 异步线程中，配合原子无阻塞回收（`tri_ready`）消除 A76 主核等待；当 `build/lanes/i8` 存在时由 `server.py` 自动启用 `LAMQ_TRI=1`。
 - `fuse_mtp.cpp` 实现草稿层投影接口。主模型仍验证 MTP 生成的候选。
 - `mknbg.c` 在配套 OpenVX 编译环境中构建 NBG。不同设备及 SDK 生成的图未必兼容。仓库不附带 SDK、设备库、图或模型派生权重。
 
 准备 `CL/cl.h`、`vip_lite.h`、OpenSSL 开发文件及设备匹配的 PVROCL、NBGlinker、VIPhal 库。Makefile 在 `build/lanes/vnd/usr/lib` 与 `build/accel/vnd/usr/lib` 查找对应厂商库。可用 `CPPFLAGS` 指定头文件目录。
 
 ```sh
-make lanes
+make lanes      # 标准 DFP16 sharednets/wide 插件
+# 或在具备 build/lanes/i8 时构建统一三芯插件：
+make tri
 make mtp-plugin
 python3 accelerator/extract_shared.py "$MODEL" sharedinput
 ```

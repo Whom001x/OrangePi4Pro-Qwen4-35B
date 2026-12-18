@@ -13,10 +13,12 @@ void panel_sdot(const uint8_t* codes,const uint16_t* sc,const uint8_t* lut,float
     };
     while(batch>0){
         const int b=std::min(8,batch);
-        // Split long integer dependencies only for shapes with a measured win.
-        if((bits==6 && (b==4 || b>=6)) ||
-           (bits==8 && ((n>=8192 && (b==4 || b==5 || b==8)) ||
-                        (n==2048 && (b==5 || b==6)))))
+        // Hardware-measured splitdot dispatch on A733:
+        if(bits==6 && b==4)
+            splitdot::run<4>(codes,sc,lut,ls,x,sx,y,stride,wm,b,r0,r1,n,bits,add);
+        else if((bits==6 && (b==2 || b>=6)) ||
+                (bits==8 && ((n>=8192 && (b==2 || b==3 || b==4 || b==5 || b==8)) ||
+                             (n==2048 && (b==5 || b==6)))))
             splitdot::run<2>(codes,sc,lut,ls,x,sx,y,stride,wm,b,r0,r1,n,bits,add);
         else switch(b){
             case 1:run.template operator()<1>();break;

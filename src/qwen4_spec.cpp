@@ -334,8 +334,16 @@ void Qwen4Engine::run_linear_batch(const PackedLinear& lin, const float* x, floa
         else prep(0,B);
         int bits = (lin.fmt == QuantFmt::LM8) ? 8 : (lin.fmt == QuantFmt::LM6 ? 6 : (lin.fmt == QuantFmt::LM5 ? 5 : 4));
         if (lin.panel) {
-            static const int lm8_panel_lim = std::clamp(int(env_float("LAMQ_LM8_PANEL_THREADS", 4)), 0, 8);
-            const int lim = (bits == 8 && (lin.n >= 8192 || (lin.m >= 8192 && lin.n <= 512))) ? lm8_panel_lim : 0;
+            int lim = 0;
+            const size_t pbytes = size_t(lin.m) * size_t(lin.n);
+            if (bits == 8 && pbytes >= (4u << 20)) {
+                if (B <= 4) lim = 2;
+                else if (B <= 6) lim = (lin.n >= 8192) ? 5 : 3;
+                else if (B <= 8) lim = (lin.n >= 8192) ? 0 : 4;
+                else lim = 0;
+            } else if (bits == 6 && B == 1 && pbytes >= (4u << 20)) {
+                lim = 4;
+            }
             pool_.parallel_for(lin.m/4, lin.n>=8192 ? 2 : lin.n<=512 ? 32 : 8, [&](int a, int b) {
                 panel_sdot(lin.panel,lin.scales_f16,lin.lut_u8,lin.lut_i8_scale,
                            xq8_p,xsc_p,y,y_stride,wmuls,B,a*4,b*4,lin.n,bits,accumulate);
@@ -1887,7 +1895,7 @@ int Qwen4Engine::run_lm_head_argmax(const float* x, int max_bucket, float* margi
                 if (bk.panel) pool_.parallel_for(bk.m/4, 32, [&](int a, int b) {
                     panel_sdot(bk.panel,bk.scales_f16,bk.lut_u8,bk.lut_i8_scale,
                                scr_q8_.data(),scr_q8_sc_.data(),bucket_out.data(),bk.m,nullptr,1,a*4,b*4,D,5,false);
-                });
+                }, bk.m >= 4096 ? 3 : 0);
                 else pool_.parallel_for(bk.m, chunk, [&](int r0, int r1) {
                     gemv_lm_sdot_rows(bk.codes, bk.scales_f16, bk.lut_u8, bk.lut_i8_scale,
                                       scr_q8_.data(), scr_q8_sc_.data(),

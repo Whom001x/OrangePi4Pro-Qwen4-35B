@@ -1,8 +1,8 @@
 **简体中文** · [English](README.en.md)
 
-# 4 GB 内存 + 16 GB 傲腾跑 35B，三芯协同实测 5.21 token/s
+# 4 GB 内存 + 16 GB 傲腾跑 35B，v7.1 软硬压榨实测 7.20 token/s（峰值 9.91）
 
-![Orange Pi 4 Pro 上运行 Qwen4-35B-A3B，4 GB 内存和 16 GB Intel 傲腾，Turbo 三轮对话实测 5.21 token/s](docs/orange-pi.svg)
+![Orange Pi 4 Pro 上运行 Qwen4-35B-A3B，4 GB 内存和 16 GB Intel 傲腾，v7.1 + LPDDR5 超频实测均速 7.20 token/s、峰值 9.91 token/s](docs/orange-pi.svg)
 
 <p align="center">
   <a href="docs/voice.md">离线语音</a> ·
@@ -19,11 +19,10 @@
 一块 **4 GB 的香橙派 4 Pro**，搭配 **16 GB Intel 傲腾 NVMe** 和一张 SD 卡，离线运行 **Qwen4-35B-A3B**。常用专家留在内存里，冷专家按需从傲腾读入。推理全在香橙派上完成，支持浏览器、命令行和流式 API。
 
 > [!IMPORTANT]
-> **最新实测（三芯统一协同 + ARM NEON 算子升级 + 512 MiB 冷缓存）：**
-> - **Turbo 档（思考关）**：三轮中文对话 **4.85 / 5.28 / 5.49 token/s（均速 5.21 token/s）**；Python LRU 代码 **4.98 token/s**（5/5 单测通过）；算术 **4.48 token/s**（结果精确）。
-> - **严格 `quality` 档（思考关，无剪枝/无 INT8 近似）**：**4.12–4.61 token/s**（草稿接受率 85%–94%，5/5 代码单测通过），已超过此前设定的 4 token/s 目标。
-> - **思考模式（`low` / `high`）**：**3.85–4.30 token/s**（922 token 手写 LRU 通过 3/3 单测），单次输出上限默认 **16,384**（最高可调 **32,768**），并自动写入 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
-> - **硬件带宽定位**：单轮硬件耗时从 **908 ms 降至 776–809 ms**；冷 80× HC 实测 DRAM 吞吐达 **8.18 GB/s**（约全志 A733 共享 LPDDR 8.5 GB/s 上限的 **96%**）。由于 CPU/GPU/NPU 共享内存总线，单纯继续向 NPU 卸载大尺寸 DFP16 稠密图实测会触发总线放大与缺页回退（如 30 层 `LAMQ_TRUNK` 反而使 `dense_ms +20 ms/轮`），故默认关闭。
+> **最新实测（v7.1 2-row 宽批量 NEON + 双核 A76 优先稠密调度 + LPDDR5/DSU/CPU 超频，配外置主动散热 33–36 °C）：**
+> - **v7.1 + LPDDR5-5376 + DSU 1768（三芯 `plan=3`）**：`handoff` 三轮对话均速 **`7.20 token/s`**（`5.34 / 6.36 / 9.91`，加权可见 **`6.70 token/s`**，3/3 自然结束）；`brief` 三轮短答 **`5.95–6.20 token/s`**（单轮峰值 `7.47 token/s`）；千字长输出均速 **`7.56 token/s`**（峰值 `7.81`）。
+> - **v7.1 + LPDDR5-5568（+54.7%）+ DSU 1820 + A76 2236 + A55 2158 + NSI 800（纯 CPU `peak=5`）**：`brief` 均速 **`6.38 token/s`**（`5.41 / 6.86 / 6.88`，加权可见 **`6.05 token/s`**，单轮仅 **`572 ms`**，`VmSwap=0`）；`handoff` 均速 **`6.09 token/s`**（峰值 **`7.25`**，3/3 自然结束）；实测 2 GB 内存位精确校验 **0 报错**，L3 带宽 **`65.2 GB/s`**，DRAM 7 核带宽 **`11.22 GB/s`（+50.8%）** / 双核 A76 **`13.8 GB/s`（+45%）**。
+> - **默频基准（v6，`LPDDR5-3600 / DSU 780 / A76 2002`）**：Turbo 三轮均速 **5.21 token/s**，严格 `quality` 档 **4.12–4.61 token/s**，思考模式（`low`/`high`）**3.85–4.30 token/s**；单次输出上限默认 **16,384**（最高可调 **32,768**），自动留档 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
 
 ## 思考模式
 
@@ -41,19 +40,19 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 
 ## 实测速度对比
 
-### 最新版本（v6 三芯协同 + NEON 升级 + 512 MiB 冷缓存）
+### 最新版本（v7.1 算子与调度优化 + A733 全链路超频）
 
-在同台 Orange Pi 4 Pro 4 GB + 16 GB Intel 傲腾上实测（`A76=2002 MHz`、`A55=1794 MHz`、`performance` 调频）：
+在同台 Orange Pi 4 Pro 4 GB（板载 **LPDDR5**，`dram_type=9`）+ 16 GB Intel 傲腾 + 外置主动散热（满载 33–36 °C）上实测：
 
-| 档位 / 场景 | 思考模式 | 实测速度 | 质量与验收 |
+| 版本与硬件配置 | 测试场景（`reasoning_effort=off`） | 三轮 / 均速 | 峰值 / 硬件拆解与备注 |
 | :--- | :--- | ---: | :--- |
-| **Turbo · 三轮中文对话**（包裹改址） | `off` | **4.85 / 5.28 / 5.49（均 5.21 token/s）** | 3/3 自然结束，状态变更全保留 |
-| **Turbo · Python LRU 代码** | `off` | **4.98 token/s** | 5/5 单元测试通过（`wide=18, peak=15`） |
-| **Turbo · 多步算术**（`37×43+19×21`） | `off` | **4.48 token/s** | 精确输出 `1591 + 399 = 1990` |
-| **严格 `quality` 档**（无剪枝/无 INT8） | `off` | **4.12–4.61 token/s** | `acc=85%–94%`，5/5 代码单测通过 |
-| **深度思考**（手写非 `OrderedDict` LRU） | `low` / `high` | **3.85–4.30 token/s** | 922 token 完整输出，3/3 单元测试通过 |
+| **v7.1 · `LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2158` + `NSI 800`**（纯 CPU `peak=5`） | `brief` 三轮短答 | **6.38 token/s**（`5.41/6.86/6.88`，加权可见 **6.05**） | **`572 ms/轮`**（`moe 249–263 / dense 237–265 / head 24`），`VmSwap=0`，3/3 自然结束 |
+| **v7.1 · `LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2158` + `NSI 800`**（纯 CPU `peak=5`） | `handoff` 三轮展开（874 tok） | **6.09 token/s**（`5.00/6.02/7.25`，加权可见 **6.10**） | 峰值 **7.25 token/s**，3/3 自然结束，满载 34–36 °C |
+| **v7.1 · `LPDDR5-5376` + `DSU 1768` + `A76 2236` + `A55 2106`**（三芯 `plan=3`） | `handoff` 三轮展开（800 tok） | **7.20 token/s**（`5.34/6.36/9.91`，加权可见 **6.70**） | 单轮峰值 **`9.91 token/s`**（`acc=100%`），3/3 自然结束，满载 33–34 °C |
+| **v7.1 · `LPDDR5-5376` + `DSU 1768` + `A76 2236` + `A55 2106`**（三芯 `plan=3`） | `brief` 三轮短答 | **5.95–6.20 token/s**（峰值 **7.47**） | 较同频 v6（5.25）纯软件提速 **+13%–18%**，比特级等价 |
+| **v6 默频 · `LPDDR5-3600` + `DSU 780` + `A76 2002` + `A55 1794`**（三芯 `plan=3`） | Turbo 三轮 / 严格 `quality` / 思考 | **5.21** / **4.12–4.61** / **3.85–4.30 token/s** | Python LRU 5/5 单测通过；单轮 `776–809 ms`（初始基线 `908 ms`） |
 
-单轮硬件开销拆解（`io_uring`）：总耗时从初始基线的 **908.3 ms/轮** 降至 **776–809 ms/轮**（`head 54→31 ms`、`moe 400→325–350 ms`、`dense 325→305–313 ms`、`draft 90→70–74 ms`）。
+> 附：全志 A733 调频调压内核模块已收录至 [tools/a733_tune/](tools/a733_tune/a733_tune.c)（使用 `dev_pm_opp_add` 保留调压投票并暴露只读 `/proc/a733_clocks`，**严禁拉高 NPU 频率 / 触碰 `dcdc2`**，因 `vf0400` 档位缺失 1008 MHz OPP 且与 HDMI0 共轨）。
 
 ### 历史基线归档（`bench/reference.json`，三轮中文对话）
 
@@ -112,6 +111,8 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 | **三芯统一协同** | [tri.cpp](tri.cpp) + [src/lanes.hpp](src/lanes.hpp) + [src/flow.hpp](src/flow.hpp)：GPU 路由预测与 NPU（40× 共享专家 + 40× 最热专家 + 精确 DFP16 MTP）统一驻留 `cpu0` 异步线程，原子无阻塞回收，A76 零阻塞；CPU 同步计算 256-entry 缓存的 `fc_embedding` | 单轮硬件耗时 `908 ms → 776–809 ms`；Draft `90 → 70–74 ms` |
 | **ARM NEON 算子** | [src/sdot_pairs.hpp](src/sdot_pairs.hpp) / [src/directdot.hpp](src/directdot.hpp) 双累加器 2-row RTR2/RTR3 MoE 核；[src/panel.hpp](src/panel.hpp) / [src/panel.cpp](src/panel.cpp) / [src/splitdot.hpp](src/splitdot.hpp) LM5/LM6/LM8 预取与分流；[src/lamq_kernels.cpp](src/lamq_kernels.cpp) 流水线 NEON 倒数与 A76 尾块保留 | MoE `400 → 325–350 ms`，Dense `325 → 305–313 ms`（比特级等价） |
 | **带宽与内存预算** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 冷 DDR 4 线程上限（8.18 GB/s 峰值）、零 malloc TLS 缓冲、Turbo 验证跳过尾部 Bucket 11（释放 149 MiB 给 `--cold-cache-mb 512`）、放宽 Turbo 弹性草稿上限至 7–8 token/轮 | Head `54 → 31 ms`；Turbo 三轮均速 **5.21 token/s**，严格档 **4.12–4.61 token/s** |
+| **v7.1 算子与带宽调度** | [src/directdot.hpp](src/directdot.hpp) 新增 `B=5..8` 零溢出 2-row 宽核 + `vpaddq_s32` 归约；[src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 路由；[src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) 按 `B` 与矩阵尺寸自适应双核 A76 优先面板限流（`B≤4` 仅 2×A76 吃满 13.8 GB/s 避免 A55 抢总线，`B≥8` 释放 7 核）；[src/rankpack.hpp](src/rankpack.hpp) 扩充至 128 槽上限 | 同频 `brief` 纯软件提速 **+13%–18%**（`5.25 → 5.95–6.20`），`dense/draft` 最高降 **27%**，100% 比特级等价 |
+| **A733 超频工具** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c)：OPP 调压调频（A76 2236 / A55 2158 / DSU 1820 / NSI 800）+ 只读 `/proc/a733_clocks`（绕过 `cpuinfo_cur_freq` 触发的自动降频）；配合 Boot0 将原厂严重降频的 LPDDR5 从 3600 MT/s 释放至 **5568 MT/s（+54.7%）** | 7 核 DRAM 带宽 `7.44 → 11.22 GB/s`（+50.8%），双核 A76 `9.51 → 13.8 GB/s`（+45%），L3 `26.5 → 65.2 GB/s`；单轮降至 **`572 ms`** |
 | **服务与日志** | [server.py](server.py) 默认 `max_tokens=16384`（最高 32,768），`MALLOC_MMAP_THRESHOLD_=16 MiB`，自动记录 `logs/live_stream.txt` 与 `logs/chat_history.jsonl` | 长思考与多轮输出可完整留档复盘 |
 
 早期一次独立采样曾观察到 GPU 8.9%、NPU 2.5% 的低表观占用，但进一步实测表明全志 A733 的真正瓶颈在 **8.5 GB/s 共享 LPDDR 总线**（冷 80× HC 已测到 **8.18 GB/s ≈ 96%**）与 **PCIe 3.0 ×1 傲腾约 629 MB/s** 链路。后续若要继续突破 6–8 token/s，主要方向是更高算术强度的权重压缩、进一步提高 MTP 单轮接受长度，或在更大带宽平台上运行。[看历史采样与负结果对照](bench/README.md#硬件采样)

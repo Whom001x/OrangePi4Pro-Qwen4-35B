@@ -1,8 +1,8 @@
 [简体中文](README.md) · **English**
 
-# Running a 35B model on 4 GB RAM and 16 GB Intel Optane at 5.21 tok/s
+# Running a 35B model on 4 GB RAM and 16 GB Intel Optane at 7.20 tok/s (9.91 peak)
 
-![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. A three-turn Turbo run reached 5.21 tokens per second.](docs/orange-pi.svg)
+![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. v7.1 + LPDDR5 overclock reached 7.20 tok/s avg (9.91 tok/s peak).](docs/orange-pi.svg)
 
 <p align="center">
   <a href="docs/voice.md#installation">Offline voice</a> ·
@@ -18,11 +18,10 @@
 **Qwen4-35B-A3B runs offline on an Orange Pi 4 Pro.** The board keeps frequently used experts in RAM and fetches other experts from a 16 GB Intel Optane NVMe drive. An SD card holds the rest of the model files. All inference runs on the board. You can use a browser, the command line or a streaming HTTP API.
 
 > [!IMPORTANT]
-> **Latest measured throughput (unified 3-chip runtime + ARM NEON kernels + 512 MiB cold cache):**
-> - **Turbo (`off`)**: Three-turn Chinese dialog reached **4.85 / 5.28 / 5.49 tok/s (avg 5.21 tok/s)**; Python LRU code **4.98 tok/s** (5/5 unit tests pass); arithmetic **4.48 tok/s** (exact).
-> - **Strict `quality` (`off`, no pruning / no INT8 approximation)**: **4.12–4.61 tok/s** (85%–94% draft acceptance, 5/5 code tests pass) — surpassing our earlier 4 tok/s strict goal.
-> - **Reasoning (`low` / `high`)**: **3.85–4.30 tok/s** (922-token hand-written LRU passed 3/3 unit tests). Default `max_tokens` is now **16,384** (configurable up to **32,768**), with automatic logging to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
-> - **Measured hardware ceiling**: Per-round hardware latency dropped from **908 ms to 776–809 ms**. Cold 80× HC streaming hits **8.18 GB/s**, ~**96%** of the Allwinner A733's ~8.5 GB/s shared LPDDR bus. Offloading additional large DFP16 dense graphs to the NPU (`LAMQ_TRUNK`) regressed `dense_ms` by +20 ms/round and increased major page faults 7.6× due to shared-DRAM amplification and 83 MiB DMA buffer pressure, so it remains disabled.
+> **Latest measured throughput (v7.1 2-row wide NEON + A76-first adaptive panel dispatch + LPDDR5/DSU/CPU overclock with active cooling @ 33–36 °C):**
+> - **v7.1 + LPDDR5-5376 + DSU 1768 (3-chip `plan=3`)**: 3-turn `handoff` avg **`7.20 tok/s`** (`5.34 / 6.36 / 9.91`, weighted visible **`6.70 tok/s`**, 3/3 natural stops); 3-turn `brief` **`5.95–6.20 tok/s`** (peak `7.47 tok/s`); long 1,149-tok run **`7.56 tok/s` avg** (`7.81` peak).
+> - **v7.1 + LPDDR5-5568 (+54.7%) + DSU 1820 + A76 2236 + A55 2158 + NSI 800 (CPU-only `peak=5`)**: 3-turn `brief` avg **`6.38 tok/s`** (`5.41 / 6.86 / 6.88`, weighted visible **`6.05 tok/s`**, **`572 ms/round`**, `VmSwap=0`); 3-turn `handoff` **`6.09 tok/s` avg** (`7.25` peak, 3/3 natural stops). Passed 2 GB bit-exact RAM verify (**0 errors**); L3 reaches **`65.2 GB/s`**, 7-core DRAM **`11.22 GB/s` (+50.8%)**, 2×A76 DRAM **`13.8 GB/s` (+45%)**.
+> - **Stock-clock baseline (v6, `LPDDR5-3600 / DSU 780 / A76 2002`)**: Turbo 3-turn avg **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s**, reasoning (`low`/`high`) **3.85–4.30 tok/s**; default `max_tokens=16,384` (up to **32,768**), logged automatically to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
 
 ## Reasoning modes
 
@@ -40,19 +39,19 @@ Set `"reasoning_effort":"low"` or another level in a request to override the def
 
 ## Measured benchmarks
 
-### Latest build (v6 unified 3-chip + ARM NEON + 512 MiB cold cache)
+### Latest build (v7.1 kernel & dispatch tuning + A733 full-stack overclock)
 
-Measured on the same Orange Pi 4 Pro 4 GB + 16 GB Intel Optane (`A76=2002 MHz`, `A55=1794 MHz`, `performance` governor):
+Measured on the same Orange Pi 4 Pro 4 GB (on-board **LPDDR5**, `dram_type=9`) + 16 GB Intel Optane with active cooling (33–36 °C full load):
 
-| Profile / Workload | Reasoning | Measured throughput | Quality & checks |
+| Build & Clock Config | Workload (`reasoning_effort=off`) | 3-Turn / Avg Throughput | Peak / Breakdown & Checks |
 | :--- | :--- | ---: | :--- |
-| **Turbo · 3-turn Chinese dialog** (parcel) | `off` | **4.85 / 5.28 / 5.49 (avg 5.21 tok/s)** | 3/3 natural stops, all state updates retained |
-| **Turbo · Python LRU code** | `off` | **4.98 tok/s** | 5/5 unit tests PASS (`wide=18, peak=15`) |
-| **Turbo · Multi-step math** (`37×43+19×21`) | `off` | **4.48 tok/s** | Exact `1591 + 399 = 1990` |
-| **Strict `quality`** (no pruning / no INT8) | `off` | **4.12–4.61 tok/s** | `acc=85%–94%`, 5/5 code tests PASS |
-| **Reasoning** (hand-written LRU, no `OrderedDict`) | `low` / `high` | **3.85–4.30 tok/s** | 922-token output, 3/3 unit tests PASS |
+| **v7.1 · `LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2158` + `NSI 800`** (CPU-only `peak=5`) | `brief` 3-turn | **6.38 tok/s** (`5.41/6.86/6.88`, vis **6.05**) | **`572 ms/rnd`** (`moe 249–263 / dense 237–265 / head 24`), `VmSwap=0`, 3/3 natural stops |
+| **v7.1 · `LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2158` + `NSI 800`** (CPU-only `peak=5`) | `handoff` 3-turn (874 tok) | **6.09 tok/s** (`5.00/6.02/7.25`, vis **6.10**) | **7.25 tok/s** peak, 3/3 natural stops, 34–36 °C load |
+| **v7.1 · `LPDDR5-5376` + `DSU 1768` + `A76 2236` + `A55 2106`** (3-chip `plan=3`) | `handoff` 3-turn (800 tok) | **7.20 tok/s** (`5.34/6.36/9.91`, vis **6.70**) | **`9.91 tok/s`** peak (`acc=100%`), 3/3 natural stops, 33–34 °C load |
+| **v7.1 · `LPDDR5-5376` + `DSU 1768` + `A76 2236` + `A55 2106`** (3-chip `plan=3`) | `brief` 3-turn | **5.95–6.20 tok/s** (peak **7.47**) | **+13%–18%** pure software speedup over same-clock v6 (5.25), bit-exact |
+| **v6 stock · `LPDDR5-3600` + `DSU 780` + `A76 2002` + `A55 1794`** (3-chip `plan=3`) | Turbo 3-turn / strict `quality` / reasoning | **5.21** / **4.12–4.61** / **3.85–4.30 tok/s** | Python LRU 5/5 tests PASS; `776–809 ms/rnd` (baseline `908 ms`) |
 
-Per-round hardware breakdown (`io_uring`): total round time dropped from **908.3 ms/round** to **776–809 ms/round** (`head 54→31 ms`, `moe 400→325–350 ms`, `dense 325→305–313 ms`, `draft 90→70–74 ms`).
+> Note: The A733 live clock/voltage kernel module is included in [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c) (uses `dev_pm_opp_add` to retain regulator votes and exposes read-only `/proc/a733_clocks`. **Never overclock the NPU or touch `dcdc2`** — the `vf0400` silicon bin omits the 1008 MHz OPP and shares `dcdc2` with HDMI0).
 
 ### Archived baseline (`bench/reference.json`, three-turn dialog)
 
@@ -119,6 +118,8 @@ Building on the archived baseline (`reference.json`, 3.95 tok/s Turbo / 3.16 tok
 | **Unified 3-chip runtime** | [tri.cpp](tri.cpp), [src/lanes.hpp](src/lanes.hpp), [src/flow.hpp](src/flow.hpp): dedicated async `cpu0` worker threads for PowerVR GPU router forecasting and VIP9000 NPU (40× shared + 40× top-hot INT8 experts + exact DFP16 MTP `fc_hidden`), lock-free atomic harvest (`tri_ready`), and 256-entry cached CPU `fc_embedding` | Per-round hardware time `908 ms → 776–809 ms`; Draft `90 → 70–74 ms` |
 | **Bit-exact ARM NEON** | [src/sdot_pairs.hpp](src/sdot_pairs.hpp) / [src/directdot.hpp](src/directdot.hpp) 2-row dual-accumulator RTR2/RTR3 MoE kernels; [src/panel.hpp](src/panel.hpp) / [src/panel.cpp](src/panel.cpp) / [src/splitdot.hpp](src/splitdot.hpp) LM5/LM6/LM8 prefetch & `splitdot` dispatch; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) pipelined `vrecpeq`+NR reciprocal and A76 tail-reserve | MoE `400 → 325–350 ms`, Dense `325 → 305–313 ms` (bit-exact) |
 | **Memory & bandwidth tuning** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 4-thread cold-DDR cap for HC LM8 panels (8.18 GB/s peak), zero-malloc TLS scratch, Bucket-10 Turbo verify (freeing 149 MiB for `--cold-cache-mb 512`), and relaxed elastic Turbo drafts up to 7–8 tokens/round | Head `54 → 31 ms`; Turbo 3-turn avg **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s** |
+| **v7.1 NEON & panel dispatch** | [src/directdot.hpp](src/directdot.hpp) zero-spill 2-row wide `B=5..8` MoE kernel + `vpaddq_s32` reduction; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 routing; [src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) adaptive A76-first panel thread limits (2×A76 saturates 13.8 GB/s for `B≤4`, all 7 threads for `B≥8`); [src/rankpack.hpp](src/rankpack.hpp) 128-slot cap | **+13%–18%** same-clock `brief` speedup (`5.25 → 5.95–6.20`), up to **-27%** on large LM8 panels, bit-exact |
+| **A733 overclocking module** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c): OPP clock/voltage tuner (A76 2236 / A55 2158 / DSU 1820 / NSI 800) + read-only `/proc/a733_clocks` (avoids `cpuinfo_cur_freq` downclock trigger); paired with Boot0 LPDDR5 tuning from stock 3600 MT/s to **5568 MT/s (+54.7%)** | 7-core DRAM `7.44 → 11.22 GB/s` (+50.8%), 2×A76 DRAM `9.51 → 13.8 GB/s` (+45%), L3 `26.5 → 65.2 GB/s`; **`572 ms/round`** |
 | **Server & logging** | [server.py](server.py) default `max_tokens=16384` (up to 32,768), `MALLOC_MMAP_THRESHOLD_=16 MiB`, live streaming (`logs/live_stream.txt`) and persistent JSONL (`logs/chat_history.jsonl`) recording | Long reasoning runs and multi-turn metrics saved automatically |
 
 While an early trace showed low standalone GPU (8.9%) and NPU (2.5%) utilization, current microbenchmarks show the Allwinner A733 is fundamentally bound by its **~8.5 GB/s shared LPDDR bus** (cold 80× HC already reaches **8.18 GB/s ≈ 96%**) and the **PCIe 3.0 ×1 Optane link (~629 MB/s)**. Further large gains require higher arithmetic intensity per byte read, longer accepted MTP bursts, or wider memory buses. [Historical profiling notes and negative results](bench/README.en.md#hardware-profile)

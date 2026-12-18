@@ -1613,13 +1613,13 @@ void gemm_rtr_sdot_rows_batch(
 #if !defined(LAMQ_FANOUT_REFERENCE)
     // Two independent SDOT chains per token. The wider table is reserved
     // for A76, whose L1 can accommodate the three-bit trellis.
-    if (B>=2 && B<=8 && (n==512 || n==2048)){
-        if (fmt==QuantFmt::RTR2 && pair_rtr2) {
+    if (B>=1 && B<=8 && (n==512 || n==2048)){
+        if (fmt==QuantFmt::RTR2 && pair_rtr2 && B>=2) {
             stream::run<2>(codes,scales_f16,pair_rtr2,lut_scale,
                 x_rev_q8_ptrs,x_rev_scale_ptrs,y_ptrs,weight_muls,B,r0,r1,n,accumulate);
             return;
         }
-        if (fmt==QuantFmt::RTR3 && pair_rtr3 && g_is_big_core && B>=2) {
+        if (fmt==QuantFmt::RTR3 && pair_rtr3 && (g_is_big_core || B>=6)) {
             stream::run<3>(codes,scales_f16,pair_rtr3,lut_scale,
                 x_rev_q8_ptrs,x_rev_scale_ptrs,y_ptrs,weight_muls,B,r0,r1,n,accumulate);
             return;

@@ -36,7 +36,7 @@ struct Counter { unsigned long long hits=0,builds=0,rows=0; };
 struct Ticket { uint8_t* data=nullptr; bool fresh=false; };
 struct Cache {
     using U=unsigned;
-    static constexpr int depth=41, max_slots=96;
+    static constexpr int depth=41, max_slots=128;
     struct Key { U last=0; uint8_t mask=0, id=0; };
     struct Slot {
         std::unique_ptr<uint8_t[]> data;

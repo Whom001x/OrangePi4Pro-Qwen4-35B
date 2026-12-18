@@ -68,11 +68,15 @@ Each row is a separate comparison in visible tokens/s. Compare the two numbers w
 | Experimental kernel read queue | 3.80 | 3.67 | Identical output, lower explicit wait |
 | Offload 30 DFP16 GDN trunk graphs to NPU (`LAMQ_TRUNK=1`) | 776 ms/rnd | +20 ms/rnd | 83 MiB DMA buffer pressure caused 7.6× more major page faults and DRAM amplification |
 | NVMe `rq_affinity=2` / `nomerges=2` | baseline | `expert_wait +39 ms/rnd` | NVMe IRQs crowded `cpu0`, delaying async GPU/NPU/`io_uring` workers |
+| Raise `--cold-cache-mb 640` + `LAMQ_PACK_MB=160` on 4 GB board | 5.95 | 3.66–3.91 | Anon RSS hit 1,000 MiB and evicted resident 2.48 GB dense mmap panels (315K `majflt`) |
+| Lower `rankpack` admission threshold (`merit 5→3`) | `made=16` | `made=33–327` | On-the-fly repacking storm added ~250 ms/rnd on short turns |
 
-## Latest v6 results and measured DRAM ceiling
+## Latest v7.1 + A733 overclock results and bandwidth scaling
 
-With the unified 3-chip runtime (`tri.cpp`), 2-row dual-accumulator ARM NEON kernels, 4-thread cold-DDR cap, and Bucket-10 / 512 MiB cold cache:
+Building on v6 stock (`776–809 ms/round`, Turbo avg `5.21 tok/s`, strict `4.12–4.61 tok/s`), v7.1 adds the zero-spill `B=5..8` 2-row wide NEON kernel, A76/A55 RTR3 routing, and **adaptive A76-first `panel_sdot` thread limiting** (on ≥4 MiB LM8 panels, 2×A76 alone hits 13.8 GB/s and beats 7 threads by **15%–27%** for `B≤4`, while releasing all 7 threads wins by **7%–12%** for `B≥8`). Paired with A733 overclocking (LPDDR5 3600 → **5568 MT/s**, DSU 780 → **1820 MHz**, A76 **2236 MHz**, A55 **2158 MHz**, NSI **800 MHz**, 33–36 °C under active cooling):
 
-- **Per-round hardware latency**: Dropped from `908.3 ms/round` to **`776–809 ms/round`** (`head 54→31 ms`, `moe 400→325–350 ms`, `dense 325→305–313 ms`, `draft 90→70–74 ms`).
-- **End-to-end throughput**: Turbo three-turn Chinese dialog **`4.85 / 5.28 / 5.49` (avg `5.21 tok/s`)**; Python LRU code **`4.98 tok/s`** (5/5 tests pass); strict `quality` **`4.12–4.61 tok/s`** (surpassing the earlier 4 tok/s strict goal); reasoning (`low`/`high`) **`3.85–4.30 tok/s`**.
-- **Measured hardware limit**: Cold 80× HC streaming reaches **`8.18 GB/s`**, ~**96%** of the Allwinner A733's ~`8.5 GB/s` shared LPDDR bus. Because CPU, GPU, and NPU share that bus, offloading additional large dense graphs to the NPU regresses throughput. [Share a reproducible result](../CONTRIBUTING.md#english).
+- **Bandwidth scaling (2 GB bit-exact RAM verify: 0 errors)**: 7-core L3 `26.5 → 65.2 GB/s`; 2×A76 DRAM `9.51 → 13.8 GB/s` (+45%); 7-core DRAM `7.44 → 11.22 GB/s` (+50.8%).
+- **Per-round hardware latency**: Dropped from `908.3 ms/round` → v6 stock `776–809 ms/round` → **`572 ms/round`** on v7.1 + LPDDR5-5568 (`moe 249–263 / dense 237–265 / head 24 / draft 55 ms`, `VmSwap=0`).
+- **End-to-end throughput**:
+  - **v7.1 + LPDDR5-5376 + DSU 1768 (3-chip `plan=3`)**: 3-turn `handoff` **`7.20 tok/s` avg** (`5.34 / 6.36 / 9.91`, weighted visible **`6.70 tok/s`**, 3/3 natural stops); 3-turn `brief` **`5.95–6.20 tok/s`** (`7.47` peak).
+  - **v7.1 + LPDDR5-5568 + DSU 1820 (CPU-only `peak=5`)**: 3-turn `brief` **`6.38 tok/s` avg** (`5.41 / 6.86 / 6.88`, weighted visible **`6.05 tok/s`**); 3-turn `handoff` **`6.09 tok/s` avg** (`7.25` peak, 3/3 natural stops). [Share a reproducible result](../CONTRIBUTING.md#english).

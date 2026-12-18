@@ -619,10 +619,13 @@ void Qwen4Engine::run_linear(const PackedLinear& lin, const float* x, float* y, 
         if (lin.fmt == QuantFmt::LM4 || lin.fmt == QuantFmt::LM5 || lin.fmt == QuantFmt::LM6 || lin.fmt == QuantFmt::LM8) {
             quantize_x_q8_blk64(scr_rht_.data(), scr_q8_.data(), scr_q8_sc_.data(), lin.n);
             if (lin.panel) {
+                const int pbits = (lin.fmt == QuantFmt::LM8) ? 8 : 6;
+                const size_t pbytes = size_t(lin.m) * size_t(lin.n);
+                const int lim = (pbytes >= (4u << 20)) ? (pbits == 8 ? 2 : 4) : 0;
                 pool_.parallel_for(lin.m/4, lin.n>=8192 ? 2 : lin.n<=512 ? 32 : 8, [&](int a,int b) {
                     panel_sdot(lin.panel,lin.scales_f16,lin.lut_u8,lin.lut_i8_scale,
-                               scr_q8_.data(),scr_q8_sc_.data(),y,lin.m,&wmul,1,a*4,b*4,lin.n,lin.fmt==QuantFmt::LM8?8:6,accumulate);
-                });
+                               scr_q8_.data(),scr_q8_sc_.data(),y,lin.m,&wmul,1,a*4,b*4,lin.n,pbits,accumulate);
+                }, lim);
                 return;
             }
             if (lin.cached_lm8 || lin.fmt == QuantFmt::LM6) {
@@ -1239,7 +1242,7 @@ void Qwen4Engine::run_lm_head(const float* x, float* logits) {
                 if (bk.panel) pool_.parallel_for(bk.m/4, 32, [&](int a, int b) {
                     panel_sdot(bk.panel,bk.scales_f16,bk.lut_u8,bk.lut_i8_scale,
                                scr_q8_.data(),scr_q8_sc_.data(),bucket_out.data(),bk.m,nullptr,1,a*4,b*4,D,5,false);
-                });
+                }, bk.m >= 4096 ? 3 : 0);
                 else pool_.parallel_for(bk.m, chunk, [&](int r0, int r1) {
                     gemv_lm_sdot_rows(bk.codes, bk.scales_f16, bk.lut_u8, bk.lut_i8_scale,
                                       scr_q8_.data(), scr_q8_sc_.data(),

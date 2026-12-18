@@ -24,7 +24,7 @@
 > - **端到端生成速度**：三芯协同（`plan=3`）`handoff` 三轮均速 **`7.20 token/s`**（单轮峰值 **`9.91 token/s`**，千字长输出均速 **`7.56 token/s`**）；纯 CPU 极速模式（`LPDDR5-5568`）`brief` 三轮均速 **`6.38 token/s`**（单轮硬件耗时仅 **`572 ms`**，`VmSwap=0`）。
 > - **内存与缓存带宽突破**：实测确认板载颗粒为 **LPDDR5**（`dram_type=9`，原厂 Boot0 严重降频至 `3600 MT/s`），解锁至 **`5568 MT/s`（+54.7%，2 GB 位精确校验 0 报错）** + **DSU (L3) `1820 MHz`（2.33×）** 后，**DRAM 双核 A76 带宽 `9.51 → 13.76 GB/s`（+44.7%）**、**4 核 `8.63 → 12.49 GB/s`（+44.7%）**、**7 核 `7.44 → 11.22 GB/s`（+50.8%）**，**L3 带宽提升 `+70%–84%`**（峰值流读达 **`65.2 GB/s`**）。
 > - **默频与严格档**：原厂默频下 Turbo 均速 **5.21 token/s**、严格 `quality` 档 **4.12–4.61 token/s**（无剪枝/无 INT8 近似）、深度思考 `high` 在超频下实测 **`5.15–5.83 token/s`**。
-> - **开箱能力**：默认 `64K` 上下文、`max_tokens` 默认 `16,384`（最高可调 **`65,536 / 64K`**），自动保存 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
+> - **开箱能力**：默认 `64K` 上下文、`max_tokens` 默认 **`65,536 / 64K`**，自动保存 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
 
 ## 实测速度对比
 
@@ -109,7 +109,7 @@
 | --- | --- | --- | --- |
 | `off` | `low` | `high` | `xhigh` |
 
-点每条回答上的 **思考中** 或 **思考过程** 就能展开和收起。收起只影响显示。思考和正文共用 `max_tokens`（默认 `16,384`，最高可调 **`65,536 / 64K`**），思考耗时计入正文首字等待。正文速度扣除思考和首段文字。剩余正文不足 2 个 token，或测速窗口短于 100 毫秒时，网页会显示「短答未计速」。
+点每条回答上的 **思考中** 或 **思考过程** 就能展开和收起。收起只影响显示。思考和正文共用 `max_tokens`（默认即 **`65,536 / 64K`**），思考耗时计入正文首字等待。正文速度扣除思考和首段文字。剩余正文不足 2 个 token，或测速窗口短于 100 毫秒时，网页会显示「短答未计速」。
 
 API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考放在 `delta.reasoning_content`，正文放在 `delta.content`。非流式响应使用 `message.reasoning_content` 和 `message.content`。多轮对话建议把完整的助手消息传回，便于复用上下文。达到长度上限时，如果思考还没结束，正文会留空。
 
@@ -140,7 +140,7 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 | **带宽与内存预算** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 零 malloc TLS 缓冲、Turbo 验证跳过尾部 Bucket 11（释放 149 MiB 给 `--cold-cache-mb 512`，4 GB 板上保住 2.48 GB 常驻 mmap 零驱逐）、放宽 Turbo 弹性草稿上限 | Head `54 → 31 ms`；默频 Turbo **5.21 token/s**，严格档 **4.12–4.61 token/s** |
 | **v7.1 宽核与面板调度** | [src/directdot.hpp](src/directdot.hpp) 新增 `B=5..8` 零溢出 2-row 宽核 + `vpaddq_s32` 归约；[src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 路由；[src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) 自适应双核 A76 优先面板限流（`B≤4` 仅 2×A76 跑满 `13.76 GB/s`，`B≥8` 释放全 7 核）；[src/rankpack.hpp](src/rankpack.hpp) 扩充至 128 槽上限 | 同频 `brief` 纯软件再提速 **+13%–18%**（`5.25 → 5.95–6.20`），大 LM8 面板直降 **15%–27%**，100% 比特级等价 |
 | **A733 超频与带宽释放** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c)：OPP 调压调频（A76 2236 / A55 2158 / DSU 1820 / NSI 800）+ 只读 `/proc/a733_clocks`；Boot0 解锁原厂降频的 LPDDR5（`3600 → 5568 MT/s`） | DRAM 7 核 `7.44 → 11.22 GB/s`（**+50.8%**），双核 A76 `9.51 → 13.76 GB/s`（**+44.7%**），L3 `+70%–84%`；单轮降至 **`572 ms`** |
-| **服务与日志** | [server.py](server.py) 默认 `max_tokens=16384`（最高 **65,536 / 64K**），`MALLOC_MMAP_THRESHOLD_=16 MiB`，自动记录 `logs/live_stream.txt` 与 `logs/chat_history.jsonl` | 长思考与 64K 长输出可完整留档复盘 |
+| **服务与日志** | [server.py](server.py) 默认 `max_tokens=65536`（64K），`MALLOC_MMAP_THRESHOLD_=16 MiB`，自动记录 `logs/live_stream.txt` 与 `logs/chat_history.jsonl` | 长思考与 64K 长输出可完整留档复盘 |
 
 早期默频阶段，全志 A733 受限于原厂降频的共享 LPDDR 总线（有效带宽约 `8.5 GB/s`）；将 LPDDR5 解锁到 `5568 MT/s`、DSU 拉至 `1820 MHz` 并叠加 v7.1 自适应面板调度后，系统瓶颈已成功前移至 **MoE 2/3-bit CPU 解包算力（A76 硬件 PLL 上限 `2236 MHz`）** 与 **PCIe 3.0 ×1 傲腾冷专家读盘等待（`~40–60 ms/轮`）**。[查看完整性能分析与负结果对照](bench/README.md#不值得重复踩的坑)
 
@@ -191,7 +191,7 @@ python3 tools/check_model.py "$MODEL" --mtp "$MTP"
 mkdir -p "$HOME/.cache/lamq-opi"
 python3 server.py --model "$MODEL" --mtp-dir "$MTP" \
   --host 127.0.0.1 --port 8080 --threads 7 --speed-profile quality \
-  --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 16384 \
+  --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 65536 \
   --kv-swap-path "$HOME/.cache/lamq-opi/kv.bin"
 ```
 

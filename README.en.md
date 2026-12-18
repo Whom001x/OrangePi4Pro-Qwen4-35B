@@ -23,7 +23,7 @@
 > - **End-to-end throughput**: 3-chip (`plan=3`) `handoff` avg **`7.20 tok/s`** (**`9.91 tok/s`** peak, **`7.56 tok/s`** on 1,149-tok run); CPU-only (`LPDDR5-5568`) `brief` avg **`6.38 tok/s`** (**`572 ms/round`**, `VmSwap=0`).
 > - **Memory & cache bandwidth breakthrough**: On-board **LPDDR5** (`dram_type=9`, severely underclocked to `3600 MT/s` in stock Boot0) unlocked to **`5568 MT/s` (+54.7%, 2 GB bit-exact verify 0 errors)** + **DSU (L3) `1820 MHz` (2.33×)** — boosting **2×A76 DRAM `9.51 → 13.76 GB/s` (+44.7%)**, **4-core DRAM `8.63 → 12.49 GB/s` (+44.7%)**, **7-core DRAM `7.44 → 11.22 GB/s` (+50.8%)**, and **L3 by +70%–84%** (up to **`65.2 GB/s`** peak stream).
 > - **Stock clocks & strict mode**: Stock v6 hits **5.21 tok/s** Turbo and **4.12–4.61 tok/s** strict `quality` (no pruning / no INT8 approx); deep reasoning (`high`) hits **`5.15–5.83 tok/s`** overclocked.
-> - **Long-context ready**: `64K` context (`max_seq=65536`), default `max_tokens=16,384` (configurable up to **`65,536 / 64K`**), auto-logged to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
+> - **Long-context ready**: `64K` context (`max_seq=65536`), default `max_tokens=65,536` (**64K**), auto-logged to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
 
 ## Measured benchmarks
 
@@ -114,7 +114,7 @@ The web UI and chat API default to **`high`**. Pick a level above the chat input
 | --- | --- | --- | --- |
 | `off` | `low` | `high` | `xhigh` |
 
-Click the disclosure above a reply to expand or collapse reasoning during and after generation. Collapsing it only changes what you see. Reasoning and the answer share `max_tokens` (default `16,384`, up to **`65,536 / 64K`**). Time to first answer includes reasoning. Answer throughput excludes reasoning and the first visible answer chunk. The UI skips speed estimates for fewer than two remaining answer tokens or a measurement window under 100 ms.
+Click the disclosure above a reply to expand or collapse reasoning during and after generation. Collapsing it only changes what you see. Reasoning and the answer share `max_tokens` (default **`65,536 / 64K`**). Time to first answer includes reasoning. Answer throughput excludes reasoning and the first visible answer chunk. The UI skips speed estimates for fewer than two remaining answer tokens or a measurement window under 100 ms.
 
 Set `"reasoning_effort":"low"` or another level in a request to override the default. Streaming responses use `delta.reasoning_content` for reasoning and `delta.content` for the answer. Non-streaming responses use `message.reasoning_content` and `message.content`. Send the complete assistant message back on the next turn for context reuse. If the token limit interrupts reasoning, the answer remains empty.
 
@@ -145,7 +145,7 @@ Building on the archived baseline (`reference.json`, 3.95 tok/s Turbo / 3.16 tok
 | **Memory & cache budget** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) zero-malloc TLS scratch, Bucket-10 Turbo verify (freeing 149 MiB for `--cold-cache-mb 512` while keeping 2.48 GB resident dense mmap panels eviction-free on 4 GB RAM), and relaxed elastic Turbo drafts | Head `54 → 31 ms`; stock Turbo **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s** |
 | **v7.1 wide NEON & panel dispatch** | [src/directdot.hpp](src/directdot.hpp) zero-spill 2-row wide `B=5..8` MoE kernel + `vpaddq_s32` reduction; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 routing; [src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) adaptive A76-first panel thread limits (2×A76 hits `13.76 GB/s` for `B≤4`, all 7 threads for `B≥8`); [src/rankpack.hpp](src/rankpack.hpp) 128-slot cap | **+13%–18%** same-clock `brief` speedup (`5.25 → 5.95–6.20`), **-15% to -27%** on large LM8 panels, bit-exact |
 | **A733 overclocking & bandwidth** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c): OPP clock/voltage tuner (A76 2236 / A55 2158 / DSU 1820 / NSI 800) + read-only `/proc/a733_clocks`; Boot0 unlocks LPDDR5 from stock `3600` to **`5568 MT/s`** | 7-core DRAM `7.44 → 11.22 GB/s` (**+50.8%**), 2×A76 DRAM `9.51 → 13.76 GB/s` (**+44.7%**), L3 `+70%–84%`; **`572 ms/round`** |
-| **Server & logging** | [server.py](server.py) default `max_tokens=16384` (up to **65,536 / 64K**), `MALLOC_MMAP_THRESHOLD_=16 MiB`, live streaming (`logs/live_stream.txt`) and persistent JSONL (`logs/chat_history.jsonl`) recording | Long reasoning and 64K outputs saved automatically |
+| **Server & logging** | [server.py](server.py) default `max_tokens=65536` (64K), `MALLOC_MMAP_THRESHOLD_=16 MiB`, live streaming (`logs/live_stream.txt`) and persistent JSONL (`logs/chat_history.jsonl`) recording | Long reasoning and 64K outputs saved automatically |
 
 At stock clocks, the Allwinner A733 was bound by its underclocked shared LPDDR bus (~`8.5 GB/s` effective). Unlocking LPDDR5 to `5568 MT/s`, DSU to `1820 MHz`, and pairing them with v7.1 adaptive panel scheduling shifts the bottleneck to **2/3-bit MoE NEON unpack compute (A76 hardware PLL caps at `2236 MHz`)** and **PCIe 3.0 ×1 Optane cold-expert reads (~`40–60 ms/round`)**. [See full profiling notes and negative results](bench/README.en.md#changes-already-tried)
 
@@ -194,7 +194,7 @@ Without an MTP head, omit `--mtp "$MTP"` from the check and pass `--mtp-dir ""` 
 mkdir -p "$HOME/.cache/lamq-opi"
 python3 server.py --model "$MODEL" --mtp-dir "$MTP" \
   --host 127.0.0.1 --port 8080 --threads 7 --speed-profile quality \
-  --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 16384 \
+  --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 65536 \
   --kv-swap-path "$HOME/.cache/lamq-opi/kv.bin"
 ```
 

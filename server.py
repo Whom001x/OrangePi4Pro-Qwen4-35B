@@ -426,7 +426,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="ctrl">
           <label>单次最大生成 Tokens</label>
-          <input type="number" id="cfgMaxTok" min="16" max="65536" step="64" value="16384" />
+          <input type="number" id="cfgMaxTok" min="16" max="65536" step="64" value="65536" />
         </div>
       </div>
       <div class="ctrl-actions">
@@ -703,7 +703,7 @@ async function sendChat() {
         messages: [...history, userMessage],
         reasoning_effort: effort,
         stream: true,
-        max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10) || 16384,
+        max_tokens: parseInt(document.getElementById("cfgMaxTok").value, 10) || 65536,
       }),
     });
     if (!resp.ok) {
@@ -1644,7 +1644,7 @@ def main():
     ap.add_argument("--kv-swap-path", default="/mnt/optane/lamq_kv_swap.bin")
     ap.add_argument("--cold-cache-mb", type=int, default=384)
     ap.add_argument("--threads", type=int, default=7)
-    ap.add_argument("--max-tokens", type=int, default=16384)
+    ap.add_argument("--max-tokens", type=int, default=65536)
     ap.add_argument("--speed-profile", choices=("turbo", "quality", "custom"))
     args = ap.parse_args()
     if not args.speed_profile:

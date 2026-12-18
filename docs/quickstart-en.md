@@ -26,7 +26,7 @@ MTP="$HOME/qwen4-mtp"
 python3 tools/check_model.py "$MODEL" --mtp "$MTP"
 mkdir -p "$HOME/.cache/lamq-opi"
 python3 server.py --model "$MODEL" --mtp-dir "$MTP" --speed-profile quality \
-  --threads 7 --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 16384 \
+  --threads 7 --cold-cache-mb 512 --kv-cache-mb 96 --max-tokens 65536 \
   --kv-swap-path "$HOME/.cache/lamq-opi/kv.bin"
 ```
 

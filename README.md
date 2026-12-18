@@ -22,7 +22,7 @@
 > **最新实测（v7.1 2-row 宽批量 NEON + 双核 A76 优先稠密调度 + LPDDR5/DSU/CPU 超频，配外置主动散热 33–36 °C）：**
 > - **v7.1 + LPDDR5-5376 + DSU 1768（三芯 `plan=3`）**：`handoff` 三轮对话均速 **`7.20 token/s`**（`5.34 / 6.36 / 9.91`，加权可见 **`6.70 token/s`**，3/3 自然结束）；`brief` 三轮短答 **`5.95–6.20 token/s`**（单轮峰值 `7.47 token/s`）；千字长输出均速 **`7.56 token/s`**（峰值 `7.81`）。
 > - **v7.1 + LPDDR5-5568（+54.7%）+ DSU 1820 + A76 2236 + A55 2158 + NSI 800（纯 CPU `peak=5`）**：`brief` 均速 **`6.38 token/s`**（`5.41 / 6.86 / 6.88`，加权可见 **`6.05 token/s`**，单轮仅 **`572 ms`**，`VmSwap=0`）；`handoff` 均速 **`6.09 token/s`**（峰值 **`7.25`**，3/3 自然结束）；实测 2 GB 内存位精确校验 **0 报错**，L3 带宽 **`65.2 GB/s`**，DRAM 7 核带宽 **`11.22 GB/s`（+50.8%）** / 双核 A76 **`13.8 GB/s`（+45%）**。
-> - **默频基准（v6，`LPDDR5-3600 / DSU 780 / A76 2002`）**：Turbo 三轮均速 **5.21 token/s**，严格 `quality` 档 **4.12–4.61 token/s**，思考模式（`low`/`high`）**3.85–4.30 token/s**；单次输出上限默认 **16,384**（最高可调 **32,768**），自动留档 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
+> - **默频基准（v6，`LPDDR5-3600 / DSU 780 / A76 2002`）**：Turbo 三轮均速 **5.21 token/s**，严格 `quality` 档 **4.12–4.61 token/s**，思考模式（`low`/`high`）**3.85–4.30 token/s**；单次输出上限默认 **16,384**（最高可调 **65,536 / 64K**），自动留档 `logs/live_stream.txt` 与 `logs/chat_history.jsonl`。
 
 ## 思考模式
 
@@ -113,7 +113,7 @@ API 请求可传 `"reasoning_effort":"low"` 等四档值。流式响应把思考
 | **带宽与内存预算** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 冷 DDR 4 线程上限（8.18 GB/s 峰值）、零 malloc TLS 缓冲、Turbo 验证跳过尾部 Bucket 11（释放 149 MiB 给 `--cold-cache-mb 512`）、放宽 Turbo 弹性草稿上限至 7–8 token/轮 | Head `54 → 31 ms`；Turbo 三轮均速 **5.21 token/s**，严格档 **4.12–4.61 token/s** |
 | **v7.1 算子与带宽调度** | [src/directdot.hpp](src/directdot.hpp) 新增 `B=5..8` 零溢出 2-row 宽核 + `vpaddq_s32` 归约；[src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 路由；[src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) 按 `B` 与矩阵尺寸自适应双核 A76 优先面板限流（`B≤4` 仅 2×A76 吃满 13.8 GB/s 避免 A55 抢总线，`B≥8` 释放 7 核）；[src/rankpack.hpp](src/rankpack.hpp) 扩充至 128 槽上限 | 同频 `brief` 纯软件提速 **+13%–18%**（`5.25 → 5.95–6.20`），`dense/draft` 最高降 **27%**，100% 比特级等价 |
 | **A733 超频工具** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c)：OPP 调压调频（A76 2236 / A55 2158 / DSU 1820 / NSI 800）+ 只读 `/proc/a733_clocks`（绕过 `cpuinfo_cur_freq` 触发的自动降频）；配合 Boot0 将原厂严重降频的 LPDDR5 从 3600 MT/s 释放至 **5568 MT/s（+54.7%）** | 7 核 DRAM 带宽 `7.44 → 11.22 GB/s`（+50.8%），双核 A76 `9.51 → 13.8 GB/s`（+45%），L3 `26.5 → 65.2 GB/s`；单轮降至 **`572 ms`** |
-| **服务与日志** | [server.py](server.py) 默认 `max_tokens=16384`（最高 32,768），`MALLOC_MMAP_THRESHOLD_=16 MiB`，自动记录 `logs/live_stream.txt` 与 `logs/chat_history.jsonl` | 长思考与多轮输出可完整留档复盘 |
+| **服务与日志** | [server.py](server.py) 默认 `max_tokens=16384`（最高 65,536 / 64K），`MALLOC_MMAP_THRESHOLD_=16 MiB`，自动记录 `logs/live_stream.txt` 与 `logs/chat_history.jsonl` | 长思考与多轮输出可完整留档复盘 |
 
 早期一次独立采样曾观察到 GPU 8.9%、NPU 2.5% 的低表观占用，但进一步实测表明全志 A733 的真正瓶颈在 **8.5 GB/s 共享 LPDDR 总线**（冷 80× HC 已测到 **8.18 GB/s ≈ 96%**）与 **PCIe 3.0 ×1 傲腾约 629 MB/s** 链路。后续若要继续突破 6–8 token/s，主要方向是更高算术强度的权重压缩、进一步提高 MTP 单轮接受长度，或在更大带宽平台上运行。[看历史采样与负结果对照](bench/README.md#硬件采样)
 

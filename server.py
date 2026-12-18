@@ -426,7 +426,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="ctrl">
           <label>单次最大生成 Tokens</label>
-          <input type="number" id="cfgMaxTok" min="16" max="32768" step="64" value="16384" />
+          <input type="number" id="cfgMaxTok" min="16" max="65536" step="64" value="16384" />
         </div>
       </div>
       <div class="ctrl-actions">
@@ -1160,7 +1160,7 @@ class LamqRuntime:
                     self.cfg["threads"] = v
                     need_restart = True
             if "max_tokens" in patch:
-                self.cfg["max_tokens"] = max(1, min(32768, int(patch["max_tokens"])))
+                self.cfg["max_tokens"] = max(1, min(65536, int(patch["max_tokens"])))
 
             if need_restart or self.proc is None or self.proc.poll() is not None:
                 self._start_daemon()
@@ -1334,7 +1334,7 @@ def make_handler(rt: LamqRuntime):
                     raise ValueError("invalid message")
                 effort = reasoning_effort(data)
                 max_tok = int(data.get("max_tokens", rt.cfg["max_tokens"]))
-                max_tok = max(1, min(32768, max_tok))
+                max_tok = max(1, min(65536, max_tok))
                 messages = list(data.get("messages", []))
                 prompt_ids = rt.build_prompt_ids(messages, effort)
                 max_seq = int(rt.cfg.get("max_seq", 65536))

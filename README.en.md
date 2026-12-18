@@ -5,53 +5,70 @@
 ![Orange Pi 4 Pro running Qwen4-35B-A3B with 4 GB of RAM and 16 GB of Intel Optane. v7.1 + LPDDR5 overclock reached 7.20 tok/s avg (9.91 tok/s peak).](docs/orange-pi.svg)
 
 <p align="center">
-  <a href="docs/voice.md#installation">Offline voice</a> ·
-  <a href="#reasoning-modes">Reasoning</a> ·
   <a href="#measured-benchmarks">Results</a> ·
+  <a href="#bandwidth-and-overclocking">Bandwidth & OC</a> ·
+  <a href="#reasoning-modes">Reasoning</a> ·
   <a href="#how-optane-fits-in">Storage layout</a> ·
+  <a href="#optimization-progress-and-hardware-evolution">Optimization stack</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="docs/voice.md#installation">Offline voice</a> ·
   <a href="bench/README.en.md">Benchmarks</a> ·
-  <a href="accelerator/README.en.md">GPU and NPU</a> ·
-  <a href="#optimization-progress-and-hardware-limits">Hardware limits</a>
+  <a href="accelerator/README.en.md">GPU & NPU</a>
 </p>
 
-**Qwen4-35B-A3B runs offline on an Orange Pi 4 Pro.** The board keeps frequently used experts in RAM and fetches other experts from a 16 GB Intel Optane NVMe drive. An SD card holds the rest of the model files. All inference runs on the board. You can use a browser, the command line or a streaming HTTP API.
+**Qwen4-35B-A3B runs offline on an Orange Pi 4 Pro (Allwinner A733, 4 GB RAM).** Resident weights stay in RAM while cold experts stream on demand via `io_uring` from a **16 GB Intel Optane NVMe** drive. All inference runs locally with a web UI, CLI, and OpenAI-compatible streaming API (**64K context / up to 64K output**).
 
 > [!IMPORTANT]
-> **Latest measured throughput (v7.1 2-row wide NEON + A76-first adaptive panel dispatch + LPDDR5/DSU/CPU overclock with active cooling @ 33–36 °C):**
-> - **v7.1 + LPDDR5-5376 + DSU 1768 (3-chip `plan=3`)**: 3-turn `handoff` avg **`7.20 tok/s`** (`5.34 / 6.36 / 9.91`, weighted visible **`6.70 tok/s`**, 3/3 natural stops); 3-turn `brief` **`5.95–6.20 tok/s`** (peak `7.47 tok/s`); long 1,149-tok run **`7.56 tok/s` avg** (`7.81` peak).
-> - **v7.1 + LPDDR5-5568 (+54.7%) + DSU 1820 + A76 2236 + A55 2158 + NSI 800 (CPU-only `peak=5`)**: 3-turn `brief` avg **`6.38 tok/s`** (`5.41 / 6.86 / 6.88`, weighted visible **`6.05 tok/s`**, **`572 ms/round`**, `VmSwap=0`); 3-turn `handoff` **`6.09 tok/s` avg** (`7.25` peak, 3/3 natural stops). Passed 2 GB bit-exact RAM verify (**0 errors**); L3 reaches **`65.2 GB/s`**, 7-core DRAM **`11.22 GB/s` (+50.8%)**, 2×A76 DRAM **`13.8 GB/s` (+45%)**.
-> - **Stock-clock baseline (v6, `LPDDR5-3600 / DSU 780 / A76 2002`)**: Turbo 3-turn avg **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s**, reasoning (`low`/`high`) **3.85–4.30 tok/s**; default `max_tokens=16,384` (up to **65,536 / 64K**), logged automatically to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
-
-## Reasoning modes
-
-The web UI and chat API default to **`high`**. Pick a level above the chat input. The next message uses it without restarting the engine. Switching levels can trigger a fresh prefill of the conversation. The speed profile is independent of this setting.
-
-| Off | Light | Deep (default) | Extra deep |
-| --- | --- | --- | --- |
-| `off` | `low` | `high` | `xhigh` |
-
-Click the disclosure above a reply to expand or collapse reasoning during and after generation. Collapsing it only changes what you see. Reasoning and the answer share `max_tokens`. Time to first answer includes reasoning. Answer throughput excludes reasoning and the first visible answer chunk. The UI skips speed estimates for fewer than two remaining answer tokens or a measurement window under 100 ms.
-
-Set `"reasoning_effort":"low"` or another level in a request to override the default. Streaming responses use `delta.reasoning_content` for reasoning and `delta.content` for the answer. Non-streaming responses use `message.reasoning_content` and `message.content`. Send the complete assistant message back on the next turn for context reuse. If the token limit interrupts reasoning, the answer remains empty.
-
-**The historical benchmarks below used `off`.** The benchmark client requests it explicitly to keep the workload comparable.
+> **Highlights (v7.1 NEON & adaptive panel scheduling + A733 full-stack overclock, active cooling @ 33–36 °C):**
+> - **End-to-end throughput**: 3-chip (`plan=3`) `handoff` avg **`7.20 tok/s`** (**`9.91 tok/s`** peak, **`7.56 tok/s`** on 1,149-tok run); CPU-only (`LPDDR5-5568`) `brief` avg **`6.38 tok/s`** (**`572 ms/round`**, `VmSwap=0`).
+> - **Memory & cache bandwidth breakthrough**: On-board **LPDDR5** (`dram_type=9`, severely underclocked to `3600 MT/s` in stock Boot0) unlocked to **`5568 MT/s` (+54.7%, 2 GB bit-exact verify 0 errors)** + **DSU (L3) `1820 MHz` (2.33×)** — boosting **2×A76 DRAM `9.51 → 13.76 GB/s` (+44.7%)**, **4-core DRAM `8.63 → 12.49 GB/s` (+44.7%)**, **7-core DRAM `7.44 → 11.22 GB/s` (+50.8%)**, and **L3 by +70%–84%** (up to **`65.2 GB/s`** peak stream).
+> - **Stock clocks & strict mode**: Stock v6 hits **5.21 tok/s** Turbo and **4.12–4.61 tok/s** strict `quality` (no pruning / no INT8 approx); deep reasoning (`high`) hits **`5.15–5.83 tok/s`** overclocked.
+> - **Long-context ready**: `64K` context (`max_seq=65536`), default `max_tokens=16,384` (configurable up to **`65,536 / 64K`**), auto-logged to `logs/live_stream.txt` and `logs/chat_history.jsonl`.
 
 ## Measured benchmarks
 
 ### Latest build (v7.1 kernel & dispatch tuning + A733 full-stack overclock)
 
-Measured on the same Orange Pi 4 Pro 4 GB (on-board **LPDDR5**, `dram_type=9`) + 16 GB Intel Optane with active cooling (33–36 °C full load):
+Measured on the same Orange Pi 4 Pro 4 GB + 16 GB Intel Optane with active cooling (33–36 °C full load):
 
-| Build & Clock Config | Workload (`reasoning_effort=off`) | 3-Turn / Avg Throughput | Peak / Breakdown & Checks |
+| Build & Clock Config | Workload (`effort=off` unless noted) | 3-Turn / Avg Throughput | Peak / Breakdown & Checks |
 | :--- | :--- | ---: | :--- |
 | **v7.1 · `LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2158` + `NSI 800`** (CPU-only `peak=5`) | `brief` 3-turn | **6.38 tok/s** (`5.41/6.86/6.88`, vis **6.05**) | **`572 ms/rnd`** (`moe 249–263 / dense 237–265 / head 24`), `VmSwap=0`, 3/3 natural stops |
 | **v7.1 · `LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2158` + `NSI 800`** (CPU-only `peak=5`) | `handoff` 3-turn (874 tok) | **6.09 tok/s** (`5.00/6.02/7.25`, vis **6.10**) | **7.25 tok/s** peak, 3/3 natural stops, 34–36 °C load |
 | **v7.1 · `LPDDR5-5376` + `DSU 1768` + `A76 2236` + `A55 2106`** (3-chip `plan=3`) | `handoff` 3-turn (800 tok) | **7.20 tok/s** (`5.34/6.36/9.91`, vis **6.70**) | **`9.91 tok/s`** peak (`acc=100%`), 3/3 natural stops, 33–34 °C load |
 | **v7.1 · `LPDDR5-5376` + `DSU 1768` + `A76 2236` + `A55 2106`** (3-chip `plan=3`) | `brief` 3-turn | **5.95–6.20 tok/s** (peak **7.47**) | **+13%–18%** pure software speedup over same-clock v6 (5.25), bit-exact |
-| **v6 stock · `LPDDR5-3600` + `DSU 780` + `A76 2002` + `A55 1794`** (3-chip `plan=3`) | Turbo 3-turn / strict `quality` / reasoning | **5.21** / **4.12–4.61** / **3.85–4.30 tok/s** | Python LRU 5/5 tests PASS; `776–809 ms/rnd` (baseline `908 ms`) |
+| **v7.1 · `LPDDR5-5568` + `DSU 1820`** (Deep reasoning `effort=high`) | Real Chinese QA (326 / 68 tok) | **5.15–5.83 tok/s** | **+25%–35%** over stock `high` (3.85–4.30), `retry=0` |
+| **v6 stock · `LPDDR5-3600` + `DSU 780` + `A76 2002` + `A55 1794`** (3-chip `plan=3`) | Turbo / strict `quality` / reasoning | **5.21** / **4.12–4.61** / **3.85–4.30 tok/s** | Python LRU 5/5 tests PASS; `776–809 ms/rnd` (baseline `908 ms`) |
 
-> Note: The A733 live clock/voltage kernel module is included in [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c) (uses `dev_pm_opp_add` to retain regulator votes and exposes read-only `/proc/a733_clocks`. **Never overclock the NPU or touch `dcdc2`** — the `vf0400` silicon bin omits the 1008 MHz OPP and shares `dcdc2` with HDMI0).
+## Bandwidth and overclocking
+
+### 1. Measured DRAM & L3 bandwidth scaling (same board)
+
+| Bandwidth Metric | Stock (`LPDDR5-3600 / DSU 780`) | OC Tier 1 (`LPDDR5-5376 / DSU 1768`) | OC Tier 2 (`LPDDR5-5568 / DSU 1820`) | Total Gain |
+| :--- | ---: | ---: | ---: | ---: |
+| **DRAM Read (2×A76)** | `9.51 GB/s` | `13.72 GB/s` (`+44.3%`) | **`13.76 GB/s`** | **`+44.7%`** |
+| **DRAM Read (4-core)** | `8.63 GB/s` | `11.90 GB/s` (`+37.9%`) | **`12.49 GB/s`** | **`+44.7%`** |
+| **DRAM Read (7-core)** | `7.44 GB/s` | `10.37 GB/s` (`+39.4%`) | **`11.22 GB/s`** | **`+50.8%`** |
+| **L3 Read (2×A76, matched harness)** | `18.34 GB/s` | **`33.74 GB/s`** | Peak stream `50.2–54.8 GB/s` | **`+84.0%+`** |
+| **L3 Read (7-core, matched harness)** | `26.54 GB/s` | **`45.00 GB/s`** | Peak stream **`59.5–65.2 GB/s`** | **`+69.6%+`** |
+| **2 GB Bit-Exact RAM Verify** | PASS | 0 errors | **0 errors (0.93 s)** | **100% clean** |
+
+> **Key architectural takeaway (why hardware OC needed v7.1 software dispatch):**
+> Two Cortex-A76 cores alone saturate **`13.76 GB/s`** from LPDDR5-5568, whereas letting 5×A55 cores contend on large (≥4 MiB) LM8 matrices drops aggregate DRAM bandwidth to `10.3–11.2 GB/s` (-20%+). v7.1 restricts ≥4 MiB LM8 panels to 2×A76 for `B≤4` (**-15% to -27%** latency) and unleashes all 7 cores for compute-bound wide verify `B≥8` (**-7% to -12%**), paired with zero-spill 2-row wide `B=5..8` MoE NEON kernels.
+
+### 2. Verified Allwinner A733 clocks & voltages (active cooling)
+
+| Subsystem | Stock | Verified Stable Clock & Voltage | Gain | Method & Safety Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **LPDDR5 RAM** | `3600 MT/s` (`1800 MHz`) | **`5568 MT/s`** (`2784 MHz`, `dram0=696`) | **`+54.7%`** | Boot0 `eGON.BT0` 4× `dram_clk` patch + additive u32 checksum |
+| **DSU (L3 Cache)** | `780 MHz` | **`1820 MHz`** @ `1.18 V` (`dcdc5`) | **`2.33×`** | [a733_tune.c](tools/a733_tune/a733_tune.c) (`1872 MHz` hit 1 bit err; `1820` has clean margin) |
+| **Cortex-A76 ×2** | `2002 MHz` | **`2236 MHz`** @ `1.18 V` (`dcdc3`) | **`+11.7%`** | `dev_pm_opp_add` retains regulator vote (hardware PLL ceiling) |
+| **Cortex-A55 ×6** | `1794 MHz` | **`2158 MHz`** @ `1.18 V` (`dcdc5`) | **`+20.3%`** | `dev_pm_opp_add` (shared `dcdc5` with DSU, 8-core stress 0 errors) |
+| **NSI Interconnect** | `600 MHz` | **`800 MHz`** (`pll-peri0-800m`) | **`+33.3%`** | `clk_set_parent` to `pll-peri0-800m` |
+| **PowerVR GPU** | Dynamic | **`1008 MHz`** (`performance`) | Max OPP | Stock top OPP locked |
+| **VIP9000 NPU** | `852 MHz` | **`852 MHz`** (stock) | — | **Never overclock NPU or touch `dcdc2`** (`vf0400` omits 1008 OPP & shares `dcdc2` with HDMI0) |
+
+> Tip: Read live clocks from `/proc/a733_clocks`. **Never read `cpufreq/cpuinfo_cur_freq`** — Linux `cpufreq` will detect `cur > policy->max` and clamp CPU frequencies back to stock.
 
 ### Archived baseline (`bench/reference.json`, three-turn dialog)
 
@@ -62,12 +79,10 @@ We asked for a parcel pickup reminder, changed the location and deadline, then c
 | Open-ended (`handoff`) | 357 | 90.37 s | **3.95** | 7.82 / 5.75 / 5.07 | 3/3 |
 | One sentence (`brief`) | 61 | 15.90 s | **3.84** | 8.43 / 6.75 / 6.47 | 3/3 |
 
-The archived longer run produced **357 visible tokens in 90.37 seconds** after the first chunk of each turn. We count time to first text separately and exclude the first chunk, stop tokens and rejected drafts. The figures describe decode throughput on those original runs.
-
-Both runs used [precomputed caches and optional accelerator plugins](accelerator/README.en.md). The public CPU build needs its own benchmark. The repository does not yet include the full build procedure for one of the MTP graphs, `hidden2048.nb`.
-
 <details>
-<summary><strong>Read the short conversation</strong> · Original replies with English translations</summary>
+<summary><strong>Read the archived notes & short conversation</strong> · Original replies with English translations</summary>
+
+The archived longer run produced **357 visible tokens in 90.37 seconds** after the first chunk of each turn, using [precomputed caches and optional accelerator plugins](accelerator/README.en.md). The repository does not yet include the full build procedure for `hidden2048.nb`.
 
 **Turn 1** · Write a one-sentence WeChat reminder for Xiao Zhou. The parcel is at the first-floor front desk. Pick it up by the end of work on Friday and bring an employee badge.
 
@@ -87,11 +102,21 @@ Both runs used [precomputed caches and optional accelerator plugins](accelerator
 >
 > I’m picking up the parcel for Xiao Zhou in the second-floor records room by noon on Thursday, and I need to remember my badge.
 
-The prompts above are paraphrased in English. The Chinese replies are verbatim. The longer run also retained the changes but repeated similar suggestions. A natural stop only means the reply finished without hitting the length limit. We have yet to quantify Turbo’s quality loss.
-
 </details>
 
 [Exact prompts](bench/prompts.json) · [Raw replies and timings](bench/reference.json) · [Measurement method](bench/README.en.md)
+
+## Reasoning modes
+
+The web UI and chat API default to **`high`**. Pick a level above the chat input. The next message uses it without restarting the engine. Switching levels can trigger a fresh prefill of the conversation. The speed profile is independent of this setting.
+
+| Off | Light | Deep (default) | Extra deep |
+| --- | --- | --- | --- |
+| `off` | `low` | `high` | `xhigh` |
+
+Click the disclosure above a reply to expand or collapse reasoning during and after generation. Collapsing it only changes what you see. Reasoning and the answer share `max_tokens` (default `16,384`, up to **`65,536 / 64K`**). Time to first answer includes reasoning. Answer throughput excludes reasoning and the first visible answer chunk. The UI skips speed estimates for fewer than two remaining answer tokens or a measurement window under 100 ms.
+
+Set `"reasoning_effort":"low"` or another level in a request to override the default. Streaming responses use `delta.reasoning_content` for reasoning and `delta.content` for the answer. Non-streaming responses use `message.reasoning_content` and `message.content`. Send the complete assistant message back on the next turn for context reuse. If the token limit interrupts reasoning, the answer remains empty.
 
 ## How Optane fits in
 
@@ -109,7 +134,7 @@ A mixture-of-experts model uses a subset of experts at each step. When the route
 
 Other local NVMe drives with direct I/O support can be used. The 9.20 GB figure covers the cold files on this particular board. Budget additional storage for the other weights, caches and KV backing file.
 
-## Optimization progress and hardware limits
+## Optimization progress and hardware evolution
 
 Building on the archived baseline (`reference.json`, 3.95 tok/s Turbo / 3.16 tok/s strict), this release includes:
 
@@ -117,12 +142,12 @@ Building on the archived baseline (`reference.json`, 3.95 tok/s Turbo / 3.16 tok
 | --- | --- | --- |
 | **Unified 3-chip runtime** | [tri.cpp](tri.cpp), [src/lanes.hpp](src/lanes.hpp), [src/flow.hpp](src/flow.hpp): dedicated async `cpu0` worker threads for PowerVR GPU router forecasting and VIP9000 NPU (40× shared + 40× top-hot INT8 experts + exact DFP16 MTP `fc_hidden`), lock-free atomic harvest (`tri_ready`), and 256-entry cached CPU `fc_embedding` | Per-round hardware time `908 ms → 776–809 ms`; Draft `90 → 70–74 ms` |
 | **Bit-exact ARM NEON** | [src/sdot_pairs.hpp](src/sdot_pairs.hpp) / [src/directdot.hpp](src/directdot.hpp) 2-row dual-accumulator RTR2/RTR3 MoE kernels; [src/panel.hpp](src/panel.hpp) / [src/panel.cpp](src/panel.cpp) / [src/splitdot.hpp](src/splitdot.hpp) LM5/LM6/LM8 prefetch & `splitdot` dispatch; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) pipelined `vrecpeq`+NR reciprocal and A76 tail-reserve | MoE `400 → 325–350 ms`, Dense `325 → 305–313 ms` (bit-exact) |
-| **Memory & bandwidth tuning** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) 4-thread cold-DDR cap for HC LM8 panels (8.18 GB/s peak), zero-malloc TLS scratch, Bucket-10 Turbo verify (freeing 149 MiB for `--cold-cache-mb 512`), and relaxed elastic Turbo drafts up to 7–8 tokens/round | Head `54 → 31 ms`; Turbo 3-turn avg **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s** |
-| **v7.1 NEON & panel dispatch** | [src/directdot.hpp](src/directdot.hpp) zero-spill 2-row wide `B=5..8` MoE kernel + `vpaddq_s32` reduction; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 routing; [src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) adaptive A76-first panel thread limits (2×A76 saturates 13.8 GB/s for `B≤4`, all 7 threads for `B≥8`); [src/rankpack.hpp](src/rankpack.hpp) 128-slot cap | **+13%–18%** same-clock `brief` speedup (`5.25 → 5.95–6.20`), up to **-27%** on large LM8 panels, bit-exact |
-| **A733 overclocking module** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c): OPP clock/voltage tuner (A76 2236 / A55 2158 / DSU 1820 / NSI 800) + read-only `/proc/a733_clocks` (avoids `cpuinfo_cur_freq` downclock trigger); paired with Boot0 LPDDR5 tuning from stock 3600 MT/s to **5568 MT/s (+54.7%)** | 7-core DRAM `7.44 → 11.22 GB/s` (+50.8%), 2×A76 DRAM `9.51 → 13.8 GB/s` (+45%), L3 `26.5 → 65.2 GB/s`; **`572 ms/round`** |
-| **Server & logging** | [server.py](server.py) default `max_tokens=16384` (up to 65,536 / 64K), `MALLOC_MMAP_THRESHOLD_=16 MiB`, live streaming (`logs/live_stream.txt`) and persistent JSONL (`logs/chat_history.jsonl`) recording | Long reasoning runs and multi-turn metrics saved automatically |
+| **Memory & cache budget** | [src/qwen4_spec.cpp](src/qwen4_spec.cpp) zero-malloc TLS scratch, Bucket-10 Turbo verify (freeing 149 MiB for `--cold-cache-mb 512` while keeping 2.48 GB resident dense mmap panels eviction-free on 4 GB RAM), and relaxed elastic Turbo drafts | Head `54 → 31 ms`; stock Turbo **5.21 tok/s**, strict `quality` **4.12–4.61 tok/s** |
+| **v7.1 wide NEON & panel dispatch** | [src/directdot.hpp](src/directdot.hpp) zero-spill 2-row wide `B=5..8` MoE kernel + `vpaddq_s32` reduction; [src/lamq_kernels.cpp](src/lamq_kernels.cpp) A76 `B=1` / A55 `B≥6` RTR3 routing; [src/qwen4_spec.cpp](src/qwen4_spec.cpp) & [src/qwen4_engine.cpp](src/qwen4_engine.cpp) adaptive A76-first panel thread limits (2×A76 hits `13.76 GB/s` for `B≤4`, all 7 threads for `B≥8`); [src/rankpack.hpp](src/rankpack.hpp) 128-slot cap | **+13%–18%** same-clock `brief` speedup (`5.25 → 5.95–6.20`), **-15% to -27%** on large LM8 panels, bit-exact |
+| **A733 overclocking & bandwidth** | [tools/a733_tune/a733_tune.c](tools/a733_tune/a733_tune.c): OPP clock/voltage tuner (A76 2236 / A55 2158 / DSU 1820 / NSI 800) + read-only `/proc/a733_clocks`; Boot0 unlocks LPDDR5 from stock `3600` to **`5568 MT/s`** | 7-core DRAM `7.44 → 11.22 GB/s` (**+50.8%**), 2×A76 DRAM `9.51 → 13.76 GB/s` (**+44.7%**), L3 `+70%–84%`; **`572 ms/round`** |
+| **Server & logging** | [server.py](server.py) default `max_tokens=16384` (up to **65,536 / 64K**), `MALLOC_MMAP_THRESHOLD_=16 MiB`, live streaming (`logs/live_stream.txt`) and persistent JSONL (`logs/chat_history.jsonl`) recording | Long reasoning and 64K outputs saved automatically |
 
-While an early trace showed low standalone GPU (8.9%) and NPU (2.5%) utilization, current microbenchmarks show the Allwinner A733 is fundamentally bound by its **~8.5 GB/s shared LPDDR bus** (cold 80× HC already reaches **8.18 GB/s ≈ 96%**) and the **PCIe 3.0 ×1 Optane link (~629 MB/s)**. Further large gains require higher arithmetic intensity per byte read, longer accepted MTP bursts, or wider memory buses. [Historical profiling notes and negative results](bench/README.en.md#hardware-profile)
+At stock clocks, the Allwinner A733 was bound by its underclocked shared LPDDR bus (~`8.5 GB/s` effective). Unlocking LPDDR5 to `5568 MT/s`, DSU to `1820 MHz`, and pairing them with v7.1 adaptive panel scheduling shifts the bottleneck to **2/3-bit MoE NEON unpack compute (A76 hardware PLL caps at `2236 MHz`)** and **PCIe 3.0 ×1 Optane cold-expert reads (~`40–60 ms/round`)**. [See full profiling notes and negative results](bench/README.en.md#changes-already-tried)
 
 **We welcome hardware measurements and small, reproducible PRs.** Run the same prompts before and after the change. Share the configuration, time to first text, visible throughput, natural stops and at least one complete public reply. No board handy? You can [check the benchmark math offline](#reproduce-the-results) or add tests for strict decoding.
 

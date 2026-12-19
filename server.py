@@ -95,6 +95,152 @@ class ReplyDecoder:
             msg["reasoning_content"] = "".join(self.parts["reasoning_content"])
         return msg
 
+def _norm_loop_text(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _alnum_count(s: str) -> int:
+    return sum(1 for ch in s if ch.isalnum())
+
+
+def _char_shingles(s: str, k: int = 4) -> frozenset:
+    low = s.lower()
+    if len(low) < k:
+        return frozenset((low,))
+    return frozenset(low[i:i + k] for i in range(len(low) - k + 1))
+
+
+def _jaccard(a: frozenset, b: frozenset) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    return inter / (len(a) + len(b) - inter)
+
+
+class ReasoningLoopDetector:
+    """Detect repetitive loops inside <think> reasoning with minimal false positives."""
+
+    def __init__(self, min_chars: int = 1200, sim_threshold: float = 0.83):
+        self.min_chars = min_chars
+        self.sim_threshold = sim_threshold
+        self.total_chars = 0
+        self.pending = ""
+        self.canon_counts = {}
+        self.canon_shingles = {}
+        self.canon_order = []
+        self.recent_lines = []
+        self.consec_dup = 0
+        self.tail = ""
+        self.last_stutter_check = 0
+        self.norm_hist = ""
+        self.norm_pend = ""
+        self.last_block_check = 0
+
+    def _canonicalize_line(self, ln: str) -> str:
+        if ln in self.canon_counts:
+            return ln
+        sh = _char_shingles(ln)
+        for prev in reversed(self.canon_order[-48:]):
+            if _jaccard(sh, self.canon_shingles[prev]) >= self.sim_threshold:
+                return prev
+        self.canon_shingles[ln] = sh
+        self.canon_order.append(ln)
+        if len(self.canon_order) > 256:
+            old = self.canon_order.pop(0)
+            self.canon_shingles.pop(old, None)
+            self.canon_counts.pop(old, None)
+        return ln
+
+    def feed(self, piece: str):
+        if not piece:
+            return None
+        self.total_chars += len(piece)
+        self.tail = (self.tail + piece)[-1000:]
+
+        # 1) Short exact substring stutter (catches tight token/phrase loops quickly).
+        if self.total_chars >= 300 and self.total_chars - self.last_stutter_check >= 80:
+            self.last_stutter_check = self.total_chars
+            tail = self.tail[-800:]
+            for w in (36, 64, 120):
+                if len(tail) >= w * 4:
+                    pat = tail[-w:]
+                    if _alnum_count(pat) >= 16 and tail.count(pat) >= 4:
+                        return f"stutter_{w}"
+
+        # 2) Line-level repetition with 4-gram Jaccard fuzzy clustering
+        #    (resilient to 1-token drift under relaxed turbo draft acceptance).
+        self.pending += piece
+        while "\n" in self.pending:
+            raw, self.pending = self.pending.split("\n", 1)
+            ln = _norm_loop_text(raw)
+            if len(ln) < 28 or _alnum_count(ln) < 12:
+                continue
+            key = self._canonicalize_line(ln)
+            c = self.canon_counts.get(key, 0) + 1
+            self.canon_counts[key] = c
+            self.recent_lines.append((key, c))
+            if len(self.recent_lines) > 120:
+                self.recent_lines.pop(0)
+            if c >= 2:
+                self.consec_dup += 1
+            else:
+                self.consec_dup = 0
+            if self.total_chars < self.min_chars:
+                continue
+            if self.consec_dup >= 6:
+                return f"consec_dup_{self.consec_dup}"
+            if len(self.recent_lines) >= 20:
+                win = self.recent_lines[-100:]
+                dup_total = sum(1 for _, cnt in win if cnt >= 2)
+                dup_lines = {l for l, cnt in win if cnt >= 2}
+                max_cnt = max(cnt for _, cnt in win)
+                if (max_cnt >= 3 and len(dup_lines) >= 3) or (dup_total >= 12 and len(dup_lines) >= 5):
+                    return f"line_loop_m{max_cnt}_d{len(dup_lines)}_t{dup_total}"
+
+        # 3) Phase-independent macro-block loop (catches no-newline prose loops).
+        self.norm_pend += piece
+        if len(self.norm_pend) >= 80:
+            chunk = _norm_loop_text(self.norm_pend)
+            self.norm_pend = ""
+            if chunk:
+                self.norm_hist = (self.norm_hist + " " + chunk)[-40000:]
+        if self.total_chars >= self.min_chars and self.total_chars - self.last_block_check >= 100:
+            self.last_block_check = self.total_chars
+            if len(self.norm_hist) >= 540:
+                pat = self.norm_hist[-180:]
+                if _alnum_count(pat) >= 80 and self.norm_hist[:-180].count(pat) >= 2:
+                    return "block_loop_3x"
+        return None
+
+
+def _extract_hw_stats(kv: dict) -> dict:
+    hw = {key: int(kv.get(key, 0)) for key in (
+        "gpu_calls", "npu_calls", "fc_fallback", "npu_z", "gpu_hint",
+        "npu_shared", "lane_retry", "hint_reads", "hint_hits", "npu_trunk",
+        "pack_hits", "pack_made", "pack_eligible", "wide_rounds", "peak_draft",
+    )}
+    hw.update({k: float(kv.get(k, 0)) for k in (
+        "hint_ms", "shared_ms", "trunk_wait_ms", "draft_ms", "verify_ms",
+        "moe_ms", "dense_ms", "head_ms", "expert_wait_ms",
+    )})
+    hw["gpu_calls"] += hw["gpu_hint"]
+    hw["npu_calls"] += hw["npu_shared"] + hw["npu_trunk"]
+    hw["fc_fallback"] += hw["lane_retry"]
+    return hw
+
+
+def _merge_hw_stats(a: dict, b: dict) -> dict:
+    out = {}
+    for k in b:
+        if k == "peak_draft":
+            out[k] = max(a.get(k, 0), b.get(k, 0))
+        else:
+            out[k] = a.get(k, 0) + b.get(k, 0)
+    return out
+
+
 
 def profile_name(cfg):
     for name, values in PROFILES.items():
@@ -762,7 +908,7 @@ async function sendChat() {
               document.getElementById("mTtft").textContent = ttft + " ms";
               document.getElementById("mDecode").textContent = speed;
               if (reasoningText) {
-                const label = s.reasoning_finished ? "思考过程" : "思考未完成";
+                const label = s.reasoning_loop_broken ? "思考已熔断" : (s.reasoning_finished ? "思考过程" : "思考未完成");
                 summary.textContent = `${label} · ${effort} · ${s.reasoning_tokens} token · ${(s.reasoning_ms / 1000).toFixed(1)} 秒`;
               }
               if (!fullText && !s.cancelled) {
@@ -773,6 +919,7 @@ async function sendChat() {
               metaEl.textContent = `正文首字 ${ttft} ms · ${speed} · KV 复用 ${s.reused_tokens ?? 0} · 最长间隔 ${Math.round(s.max_text_gap_ms ?? 0)} ms · 接受率 ${s.accept_pct ?? "--"}%${s.draft_slack > 0 ? " · 近似 " + s.relaxed_tokens + " 个" : ""} · RSS ${s.peak_rss_mib ?? "--"} MiB`;
               if (s.gpu_calls || s.npu_calls) metaEl.textContent += ` · GPU ${s.gpu_calls} 次 · NPU ${s.npu_calls} 次`;
               if (s.fc_fallback) metaEl.textContent += ` · CPU 回退 ${s.fc_fallback} 次`;
+              if (s.reasoning_loop_broken) metaEl.textContent += ` · 复读熔断(${s.loop_break_tokens ?? 0} tok)`;
               if (follow) messagesEl.scrollTop = messagesEl.scrollHeight;
             } else if (s.prefill_ms != null) {
               metaEl.textContent = effort === "off" ? "正在生成…" : "正在思考…";
@@ -1376,6 +1523,14 @@ def make_handler(rt: LamqRuntime):
                 stats = {"reasoning_effort": effort, "profile": profile_name(rt.cfg), "draft_slack": rt.cfg.get("draft_slack", 0)}
                 reply = ReplyDecoder(rt, effort)
                 saw_eos = False
+                loop_breaker_on = os.environ.get("LAMQ_LOOP_BREAKER", "1") != "0" and effort != "off"
+                loop_detector = ReasoningLoopDetector() if loop_breaker_on else None
+                loop_reason = None
+                loop_broken = False
+                cancel_sent = False
+                pass1_kv = None
+                pass1_hw = None
+                injected_close_count = 0
                 log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
                 live_field = None
                 try:
@@ -1447,6 +1602,9 @@ def make_handler(rt: LamqRuntime):
                         raise RuntimeError(s)
                     if s.startswith("PREFILL "):
                         kv = _parse_kv_line(s)
+                        if pass1_kv is not None:
+                            stats["loop_bridge_prefill_ms"] = float(kv.get("ms", 0.0))
+                            continue
                         stats["reused_tokens"] = int(kv.get("reused", 0))
                         stats["delta_tokens"] = int(kv.get("delta", 0))
                         stats["prefill_ms"] = float(kv.get("ms", 0.0))
@@ -1470,24 +1628,93 @@ def make_handler(rt: LamqRuntime):
                             continue
                         if saw_eos:
                             continue
+                        prev_thinking = reply.thinking
+                        prev_rc_len = len(reply.parts["reasoning_content"])
                         emit_token(tid)
+                        if (loop_detector is not None and not cancel_sent
+                                and prev_thinking and reply.thinking
+                                and len(reply.parts["reasoning_content"]) > prev_rc_len):
+                            hit = loop_detector.feed(reply.parts["reasoning_content"][-1])
+                            if hit:
+                                loop_reason = hit
+                                cancel_sent = True
+                                rt.cancel_current()
                     elif s.startswith("DONE "):
                         emit_token(None)
-                        finished_at = time.perf_counter()
                         kv = _parse_kv_line(s)
+                        cur_hw = _extract_hw_stats(kv)
+                        if (pass1_kv is None and loop_reason is not None
+                                and not saw_eos and not client_disconnected):
+                            p1_tok_expected = int(kv.get("tokens", 0)) + 1
+                            if p1_tok_expected != len(reply.ids):
+                                raise RuntimeError("incomplete token stream")
+                            close_ids = []
+                            if reply.thinking:
+                                bridge_text = "\n\nI have repeated myself enough. Let me stop thinking and output the final answer now.\n"
+                                close_ids = rt.tok.encode_text(bridge_text) + [rt.tok.special["</think>"]]
+                                for cid in close_ids:
+                                    emit_token(cid)
+                                emit_token(None)
+                            rem_max_tok = min(max_tok - len(reply.ids), max_seq - len(prompt_ids) - len(reply.ids) - 16)
+                            if rem_max_tok >= 32 and not client_disconnected:
+                                pass1_kv = kv
+                                pass1_hw = cur_hw
+                                injected_close_count = len(close_ids)
+                                loop_broken = True
+                                loop_detector = None
+                                p2_csv = ",".join(map(str, prompt_ids + reply.ids))
+                                p.stdin.write(f"GEN {rem_max_tok} {p2_csv}\n")
+                                p.stdin.flush()
+                                continue
+                        finished_at = time.perf_counter()
                         rt.active_accel = active_path(kv)
-                        rt.last_hw = {key:int(kv.get(key,0)) for key in ("gpu_calls","npu_calls","fc_fallback","npu_z","gpu_hint","npu_shared","lane_retry","hint_reads","hint_hits","npu_trunk","pack_hits","pack_made","pack_eligible","wide_rounds","peak_draft")}
-                        rt.last_hw.update({k:float(kv.get(k,0)) for k in ("hint_ms","shared_ms","trunk_wait_ms","draft_ms","verify_ms","moe_ms","dense_ms","head_ms","expert_wait_ms")})
-                        rt.last_hw["gpu_calls"] += rt.last_hw["gpu_hint"]
-                        rt.last_hw["npu_calls"] += rt.last_hw["npu_shared"] + rt.last_hw["npu_trunk"]
-                        rt.last_hw["fc_fallback"] += rt.last_hw["lane_retry"]
+                        rt.last_hw = _merge_hw_stats(pass1_hw, cur_hw) if pass1_hw is not None else cur_hw
                         stats.update(rt.last_hw)
                         stats["accelerator"] = rt.active_accel
-                        stats["decode_tok_s"] = float(kv.get("tok_s", 0.0))
-                        stats["accept_pct"] = float(kv.get("accept", 0.0))
-                        stats["relaxed_tokens"] = int(kv.get("relaxed", 0))
-                        stats["drafted_tokens"] = int(kv.get("drafted", 0))
-                        stats["decode_tokens"] = int(kv.get("tokens", 0))
+                        p2_dec = int(kv.get("tokens", 0))
+                        p2_tps = float(kv.get("tok_s", 0.0))
+                        p2_dr = int(kv.get("drafted", 0))
+                        p2_acc = float(kv.get("accept", 0.0))
+                        p2_cold = float(kv.get("cold_mb_tok", 0.0))
+                        if pass1_kv is not None:
+                            p1_dec = int(pass1_kv.get("tokens", 0))
+                            p1_tps = float(pass1_kv.get("tok_s", 0.0))
+                            p1_dr = int(pass1_kv.get("drafted", 0))
+                            p1_acc = float(pass1_kv.get("accept", 0.0))
+                            p1_cold = float(pass1_kv.get("cold_mb_tok", 0.0))
+                            merged_dec = p1_dec + p2_dec
+                            t1 = (p1_dec / p1_tps) if p1_dec > 0 and p1_tps > 0 else 0.0
+                            t2 = (p2_dec / p2_tps) if p2_dec > 0 and p2_tps > 0 else 0.0
+                            stats["decode_tokens"] = merged_dec
+                            stats["decode_tok_s"] = round(merged_dec / (t1 + t2), 2) if (t1 + t2) > 0 else 0.0
+                            stats["drafted_tokens"] = p1_dr + p2_dr
+                            stats["accept_pct"] = round((p1_acc * p1_dr + p2_acc * p2_dr) / (p1_dr + p2_dr), 1) if (p1_dr + p2_dr) > 0 else 0.0
+                            stats["relaxed_tokens"] = int(pass1_kv.get("relaxed", 0)) + int(kv.get("relaxed", 0))
+                            stats["rounds"] = int(pass1_kv.get("rounds", 0)) + int(kv.get("rounds", 0))
+                            stats["cold_mb_tok"] = round((p1_cold * p1_dec + p2_cold * p2_dec) / merged_dec, 1) if merged_dec > 0 else 0.0
+                            stats["peak_rss_mib"] = max(float(pass1_kv.get("rss", 0.0)), float(kv.get("rss", 0.0)))
+                            stats["prefill_ms"] = float(pass1_kv.get("prefill_ms", stats.get("prefill_ms", 0.0)))
+                            stats["prefill_tok_s"] = float(pass1_kv.get("prefill_tok_s", stats.get("prefill_tok_s", 0.0)))
+                            stats["reused_tokens"] = int(pass1_kv.get("reused", stats.get("reused_tokens", 0)))
+                            stats["delta_tokens"] = int(pass1_kv.get("delta", stats.get("delta_tokens", 0)))
+                            stats["reasoning_loop_broken"] = True
+                            stats["loop_break_reason"] = loop_reason
+                            stats["loop_break_tokens"] = p1_dec + 1
+                            expected_total = (p1_dec + 1) + injected_close_count + (p2_dec + 1)
+                        else:
+                            stats["decode_tok_s"] = p2_tps
+                            stats["accept_pct"] = p2_acc
+                            stats["relaxed_tokens"] = int(kv.get("relaxed", 0))
+                            stats["drafted_tokens"] = p2_dr
+                            stats["decode_tokens"] = p2_dec
+                            stats["rounds"] = int(kv.get("rounds", 0))
+                            stats["cold_mb_tok"] = p2_cold
+                            stats["peak_rss_mib"] = float(kv.get("rss", stats.get("peak_rss_mib", 0.0)))
+                            stats["prefill_ms"] = float(kv.get("prefill_ms", stats.get("prefill_ms", 0.0)))
+                            stats["prefill_tok_s"] = float(kv.get("prefill_tok_s", stats.get("prefill_tok_s", 0.0)))
+                            stats["reused_tokens"] = int(kv.get("reused", stats.get("reused_tokens", 0)))
+                            stats["delta_tokens"] = int(kv.get("delta", stats.get("delta_tokens", 0)))
+                            expected_total = p2_dec + 1
                         stats["completion_tokens"] = len(reply.ids)
                         stats["reasoning_tokens"] = reply.counts["reasoning_content"]
                         stats["answer_tokens"] = reply.counts["content"]
@@ -1516,15 +1743,8 @@ def make_handler(rt: LamqRuntime):
                         stats["generation_ms"] = round((finished_at-request_start)*1000, 1)
                         stats["eos"] = saw_eos
                         stats["cancelled"] = bool(int(kv.get("cancelled", 0)))
-                        stats["rounds"] = int(kv.get("rounds", 0))
-                        if stats["decode_tokens"]+1 != len(reply.ids) + int(saw_eos):
+                        if expected_total != len(reply.ids) + int(saw_eos):
                             raise RuntimeError("incomplete token stream")
-                        stats["prefill_ms"] = float(kv.get("prefill_ms", stats.get("prefill_ms", 0.0)))
-                        stats["prefill_tok_s"] = float(kv.get("prefill_tok_s", stats.get("prefill_tok_s", 0.0)))
-                        stats["reused_tokens"] = int(kv.get("reused", stats.get("reused_tokens", 0)))
-                        stats["delta_tokens"] = int(kv.get("delta", stats.get("delta_tokens", 0)))
-                        stats["cold_mb_tok"] = float(kv.get("cold_mb_tok", 0.0))
-                        stats["peak_rss_mib"] = float(kv.get("rss", stats.get("peak_rss_mib", 0.0)))
                         rt.cached_tokens = int(kv.get("cached", rt.cached_tokens))
                         stats["cached_tokens"] = rt.cached_tokens
                         rt.kv_stats["used"] = int(kv.get("kv_used", rt.kv_stats["used"]))
@@ -1537,13 +1757,14 @@ def make_handler(rt: LamqRuntime):
                         stats["kv_hits"] = rt.kv_stats["hits"]
                         stats["kv_misses"] = rt.kv_stats["misses"]
                         stats["kv_written"] = rt.kv_stats["written"]
+                        loop_tag = f" | loop_break={loop_reason}@{stats.get('loop_break_tokens', 0)}" if loop_broken else ""
                         stats["log_line"] = (
-                            f"[DONE] {kv.get('tokens')} tok ({kv.get('rounds')} rnd) | "
+                            f"[DONE] {stats['decode_tokens']} tok ({stats['rounds']} rnd) | "
                             f"{stats['decode_tok_s']:.2f} tok/s | acc={stats['accept_pct']:.1f}% | "
                             f"effort={effort} thought={stats['reasoning_tokens']} answer={stats['answer_tokens']} | "
                             f"prefill={stats['prefill_ms']:.0f}ms (reuse={stats['reused_tokens']}+d={stats['delta_tokens']}) | "
                             f"KV={rt.kv_stats['used']}/{rt.kv_stats['slots']}p(m={rt.kv_stats['misses']},w={rt.kv_stats['written']}) | "
-                            f"cold={stats['cold_mb_tok']:.1f}MB/tok | RSS={stats['peak_rss_mib']:.0f}MiB"
+                            f"cold={stats['cold_mb_tok']:.1f}MB/tok | RSS={stats['peak_rss_mib']:.0f}MiB{loop_tag}"
                         )
                         break
 

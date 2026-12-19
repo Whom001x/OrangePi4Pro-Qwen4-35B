@@ -70,13 +70,19 @@ Each row is a separate comparison in visible tokens/s. Compare the two numbers w
 | NVMe `rq_affinity=2` / `nomerges=2` | baseline | `expert_wait +39 ms/rnd` | NVMe IRQs crowded `cpu0`, delaying async GPU/NPU/`io_uring` workers |
 | Raise `--cold-cache-mb 640` + `LAMQ_PACK_MB=160` on 4 GB board | 5.95 | 3.66–3.91 | Anon RSS hit 1,000 MiB and evicted resident 2.48 GB dense mmap panels (315K `majflt`) |
 | Lower `rankpack` admission threshold (`merit 5→3`) | `made=16` | `made=33–327` | On-the-fly repacking storm added ~250 ms/rnd on short turns |
+| Push LPDDR5 to `5760 / 5952 / 6144 MT/s` | `5568` (200 GB 0 err) | Byte 6 bit 54/55 flips | Single-bit `1→0` flips at 84/22/7 GB at stock voltage; `6336` fails to boot |
+| Run `A76 ≥ 2392 MHz` under real 3-chip+DMA | `2236 @ 1.18V` | `2392` reset / `2444` drop | Synthetic passes `2548`, but real load adds ~0% speed and trips droop/`D3cold` |
+| `MBUS=852` (`pll-npu/1`) / `NSI=800` | `MBUS=696` (`790.5 MB/s`) | reset / `NonFatalErr+` | `MBUS=852` fails at fixed `0.90V`; `NSI=800` adds +0% to Optane |
+| Force `PCIe MPS=256B` / `MRRS=4096B` | `128B / 512B` | `789.6 / 789.2 MB/s` | Root port `MPS=256B` sets `NonFatalErr+`; zero gain |
 
-## Latest v7.1 + A733 overclock results and bandwidth scaling
+> Integrity note: GNU `dd iflag=direct bs=4M` piped to `sha256sum` shows random corruption at `384 KB` even at stock clocks on this board, while C `pread(O_DIRECT)`, buffered reads, and `dd bs=1M` all match 100% (`bad=0`). Use C `pread(O_DIRECT)` or `bs=1M` for NVMe checks.
 
-Building on v6 stock (`776–809 ms/round`, Turbo avg `5.21 tok/s`, strict `4.12–4.61 tok/s`), v7.1 adds the zero-spill `B=5..8` 2-row wide NEON kernel, A76/A55 RTR3 routing, and **adaptive A76-first `panel_sdot` thread limiting** (on ≥4 MiB LM8 panels, 2×A76 alone hits 13.8 GB/s and beats 7 threads by **15%–27%** for `B≤4`, while releasing all 7 threads wins by **7%–12%** for `B≥8`). Paired with A733 overclocking (LPDDR5 3600 → **5568 MT/s**, DSU 780 → **1820 MHz**, A76 **2236 MHz**, A55 **2158 MHz**, NSI **800 MHz**, 33–36 °C under active cooling):
+## Latest v7.1 + A733 full-subsystem limits
 
-- **Bandwidth scaling (2 GB bit-exact RAM verify: 0 errors)**: 7-core L3 `26.5 → 65.2 GB/s`; 2×A76 DRAM `9.51 → 13.8 GB/s` (+45%); 7-core DRAM `7.44 → 11.22 GB/s` (+50.8%).
-- **Per-round hardware latency**: Dropped from `908.3 ms/round` → v6 stock `776–809 ms/round` → **`572 ms/round`** on v7.1 + LPDDR5-5568 (`moe 249–263 / dense 237–265 / head 24 / draft 55 ms`, `VmSwap=0`).
-- **End-to-end throughput**:
-  - **v7.1 + LPDDR5-5376 + DSU 1768 (3-chip `plan=3`)**: 3-turn `handoff` **`7.20 tok/s` avg** (`5.34 / 6.36 / 9.91`, weighted visible **`6.70 tok/s`**, 3/3 natural stops); 3-turn `brief` **`5.95–6.20 tok/s`** (`7.47` peak).
-  - **v7.1 + LPDDR5-5568 + DSU 1820 (CPU-only `peak=5`)**: 3-turn `brief` **`6.38 tok/s` avg** (`5.41 / 6.86 / 6.88`, weighted visible **`6.05 tok/s`**); 3-turn `handoff` **`6.09 tok/s` avg** (`7.25` peak, 3/3 natural stops). [Share a reproducible result](../CONTRIBUTING.md#english).
+Building on v6 stock (`776–809 ms/round`, Turbo avg `5.21 tok/s`, strict `4.12–4.61 tok/s`), v7.1 adds the zero-spill `B=5..8` 2-row wide NEON kernel, A76/A55 RTR3 routing, and **adaptive A76-first `panel_sdot` thread limiting** (2×A76 beats 7 threads by **15%–27%** on ≥4 MiB LM8 panels for `B≤4`; all 7 threads win by **7%–12%** for `B≥8`). Locked at the zero-error full-subsystem limit (**`LPDDR5-5568` + `DSU 1820` + `A76 2236` + `A55 2210` + `MBUS 696` + `NSI 600`**, active cooling 52–54 °C, kernel `nvme_core.default_ps_max_latency_us=0 pcie_aspm=off pcie_port_pm=off`):
+
+- **Bandwidth & integrity**: 2×A76 DRAM `9.51 → 14.76–14.98 GB/s` (+55%–57%), 7-core DRAM `7.44 → 10.82–11.19 GB/s`; L3 `18.34/26.54 → 40.9–48.1 / 43.5 GB/s` (peak stream `65.2 GB/s`); Optane `QD=2/4` **`689.4 → 790.5 MB/s` (+14.7%)**; **200 GB PRNG + 1.5 GB `QD=4`: 0 errors**.
+- **End-to-end throughput (broke 10 tok/s)**:
+  - **Final 3-chip `plan=3` (`5568 + 1820 + 2236 + 2210 + MBUS 696`)**: `ECHO-2` (`acc=100%`, `13.21 t/r`) hit **`10.36 tok/s`** (`moe 472 / d 616 / h 56 / dr 13 / `**`w 30 ms`**, down **65.1%** from `86 ms` on old `9.91`); 3-turn `handoff` avg **`7.32 tok/s`** (`6.16 / 7.97 / 7.83`, 3/3 natural stops); fresh `brief`/prose/code **`5.37–6.05 tok/s`**.
+  - **2.45 h endurance soak**: `5568 + 1820 + 2236 + 2158 + NSI 800` generated **`65,489 tok / 8,809.3 s` (`7.43 tok/s` avg)**, `228K` GPU + `345K` NPU calls, 0 crashes.
+  - **Historical comparisons**: `5376 + 1768` (`plan=3`) `handoff` `7.20` (peak `9.91`), `brief` `5.95–6.20`; `5568 + 1820` CPU-only `peak=5` `brief` **`6.38`** (`572 ms/rnd`), `handoff` `6.09`. [Share a reproducible result](../CONTRIBUTING.md#english).
